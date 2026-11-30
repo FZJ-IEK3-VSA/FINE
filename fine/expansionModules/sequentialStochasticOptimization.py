@@ -93,8 +93,16 @@ class WindowResult:
         :class:`StochasticOptimizationResults` (for progressive hedging whether it converged,
         why it stopped, after how many iterations, and the largest deviation from the
         scenarios' average). Kept with ``keepWindowResults=False`` as well. For a
-        deterministic window ``{"converged": True, "stopReason": "deterministic"}``.
+        deterministic window ``{"converged": True, "stopReason": "deterministic",
+        "terminationCondition": ...}``.
     :type convergence: dict or None
+
+    :param terminationCondition: the solver's termination condition of the window's solve,
+        as pyomo names it: "optimal", or another condition (e.g. "maxTimeLimit") for a
+        window whose solution is feasible but not proven optimal, which only warns. Set for
+        the extensive form and the deterministic window, None for progressive hedging,
+        which has no single solve (see ``convergence`` there).
+    :type terminationCondition: string or None
     """
 
     startYear: int
@@ -107,6 +115,7 @@ class WindowResult:
     implementedCommissioning: dict
     results: object = None
     convergence: dict = None
+    terminationCondition: str = None
 
 
 class SequentialStochasticResults:
@@ -114,10 +123,29 @@ class SequentialStochasticResults:
 
     :param windows: the windows in the order they were solved
     :type windows: list of WindowResult
+
+    :param stockCommissioningThreshold: the threshold the run handed the implemented
+        decisions over with (see :func:`sequentialStochasticOptimization`).
+        :func:`evaluateImplementedPathway` applies the same one.
+        |br| * the default value is 1e-5
+    :type stockCommissioningThreshold: positive float
     """
 
-    def __init__(self, windows):
+    def __init__(self, windows, stockCommissioningThreshold=1e-5):
         self.windows = windows
+        self.stockCommissioningThreshold = stockCommissioningThreshold
+
+    @property
+    def suboptimalWindows(self):
+        """The windows whose solve did not end with the termination condition "optimal"
+        (progressive hedging windows, which have none, are not listed: see their
+        ``convergence``).
+        """
+        return [
+            window
+            for window in self.windows
+            if window.terminationCondition not in (None, "optimal")
+        ]
 
     @property
     def implementedCommissioning(self):
@@ -272,6 +300,34 @@ def _planWindows(numberOfYears, lastIndex, windowLength, stepLength, endOfHorizo
     return windows
 
 
+def _implementedStock(commissioning, stockCommissioningThreshold):
+    """Return what a component's implemented commissioning of one year is handed over as.
+
+    The one rule for both the hand-over to the next window (:func:`_handOverStock`) and
+    :func:`evaluateImplementedPathway`, so that the evaluation fixes exactly the capacity
+    the windows built on. Solver noise is removed in two steps: negative values (a
+    commissioning variable is nonnegative, so they are noise within the solver's
+    tolerances) and missing ones become zero, and a commissioning whose sum over the
+    locations is not above the threshold is no commissioning at all. The rest is rounded
+    to _STOCK_COMMISSIONING_DIGITS, since the stock checks of utils warn about the full
+    float64 precision of a solved commissioning.
+
+    :param commissioning: the commissioning of every location (1-dim) or connection
+        (2-dim) of the component in one year
+    :type commissioning: pd.Series
+
+    :param stockCommissioningThreshold: capacity the sum over the locations has to exceed
+    :type stockCommissioningThreshold: positive float
+
+    :return: the handed-over commissioning, or None if nothing is handed over
+    :rtype: pd.Series or None
+    """
+    commissioning = commissioning.astype(float).fillna(0.0).clip(lower=0.0)
+    if not commissioning.sum() > stockCommissioningThreshold:
+        return None
+    return commissioning.round(_STOCK_COMMISSIONING_DIGITS)
+
+
 def _handOverStock(
     compEntry,
     classname,
@@ -293,17 +349,13 @@ def _handOverStock(
     if handOverModel is not None:
         for year in handOverYears:
             commissioning = _previousCommissioning(handOverModel, comp, year)
-            if (
-                commissioning is not None
-                and commissioning.sum() > stockCommissioningThreshold
-            ):
+            if commissioning is None:
+                continue
+            handedOver = _implementedStock(commissioning, stockCommissioningThreshold)
+            if handedOver is not None:
                 if stock is None:
                     stock = {}
-                # rounded as rollingHorizonOptimization does, since the stock checks of
-                # utils warn about the full float64 precision of a solved commissioning
-                stock[year] = commissioning.astype(float).round(
-                    _STOCK_COMMISSIONING_DIGITS
-                )
+                stock[year] = handedOver
 
         # Stock is decommissioned a technical lifetime after it became available, i.e.
         # after the lead time of its year; the rule utils.checkStockYears applies when the
@@ -420,7 +472,11 @@ def _solveDeterministicWindow(
         includeIsBuiltBinaryVariables=msspSettings.get(
             "includeIsBuiltBinaryVariables", True
         ),
-        convergence={"converged": True, "stopReason": "deterministic"},
+        convergence={
+            "converged": True,
+            "stopReason": "deterministic",
+            "terminationCondition": model.solverSpecs.get("terminationCondition"),
+        },
     )
 
 
@@ -470,6 +526,7 @@ def evaluateImplementedPathway(
     timeSeriesAggregation=False,
     temporalAggregationSpecs=None,
     optimizeSettings=None,
+    stockCommissioningThreshold=None,
 ):
     """Solve the pathway with every commissioning decision fixed to the implemented one.
 
@@ -484,6 +541,13 @@ def evaluateImplementedPathway(
     available, which for the last decisions lies after the evaluated years.
     commissioningMin, commissioningMax and commissioningFix are dropped. Binary is-built
     decisions are not fixed, they follow from the commissioning.
+
+    The decisions are fixed to what the windows handed over as stock, by the rule of the
+    hand-over: per component and year, negative values become zero, a commissioning whose
+    sum over the locations is not above ``stockCommissioningThreshold`` becomes zero
+    everywhere, and the rest is rounded to 10 digits. Fixing the raw solver values instead
+    would add capacity the later windows did not know about, and push a later window that
+    built up to a capacity limit over it.
 
     :param esM: energy system model of the whole pathway, holding the realized data. It is
         neither optimized nor modified.
@@ -515,6 +579,14 @@ def evaluateImplementedPathway(
         |br| * the default value is None
     :type optimizeSettings: dict or None
 
+    :param stockCommissioningThreshold: capacity a component's commissioning of a year,
+        summed over the locations, has to exceed to count (see above). For a
+        SequentialStochasticResults instance, the threshold of its run is taken; passing a
+        different one raises an error. For a dict it defaults to 1e-5, the default of
+        :func:`sequentialStochasticOptimization`; pass the run's value if it used another.
+        |br| * the default value is None
+    :type stockCommissioningThreshold: positive float or None
+
     :return: the solved energy system model of the implemented years
     :rtype: EnergySystemModel instance
     """
@@ -522,7 +594,21 @@ def evaluateImplementedPathway(
         "optimizeSettings", optimizeSettings, _RESERVED_OPTIMIZE_SETTINGS
     )
     if isinstance(implementedCommissioning, SequentialStochasticResults):
+        runThreshold = implementedCommissioning.stockCommissioningThreshold
+        if (
+            stockCommissioningThreshold is not None
+            and stockCommissioningThreshold != runThreshold
+        ):
+            raise ValueError(
+                f"stockCommissioningThreshold={stockCommissioningThreshold} differs from "
+                f"the threshold of {runThreshold} the run handed its decisions over with. "
+                "The evaluation has to fix what the windows built on, so leave it out."
+            )
+        stockCommissioningThreshold = runThreshold
         implementedCommissioning = implementedCommissioning.implementedCommissioning
+    elif stockCommissioningThreshold is None:
+        stockCommissioningThreshold = 1e-5
+    utils.isPositiveNumber(stockCommissioningThreshold)
     years = sorted({key[3] for key in implementedCommissioning})
     pathwayYears = list(esM.investmentPeriodNames)
     if not years or years != pathwayYears[: len(years)]:
@@ -531,9 +617,21 @@ def evaluateImplementedPathway(
             f"model without gaps, {pathwayYears[:1]} onwards; got the years {years}."
         )
 
-    decisions = {}
+    rawDecisions = {}
     for (_, compName, loc, year), value in implementedCommissioning.items():
-        decisions.setdefault(compName, {}).setdefault(year, {})[loc] = value
+        rawDecisions.setdefault(compName, {}).setdefault(year, {})[loc] = value
+    # what the windows handed over; a component-year that was not handed over is fixed to
+    # zero, like any location missing from it
+    decisions = {}
+    for compName, perYear in rawDecisions.items():
+        decisions[compName] = {}
+        for year, perLocation in perYear.items():
+            handedOver = _implementedStock(
+                pd.Series(perLocation, dtype=float), stockCommissioningThreshold
+            )
+            decisions[compName][year] = (
+                {} if handedOver is None else handedOver.to_dict()
+            )
 
     esmDict, compDict = fn.dictIO.exportToDict(esM)
     evaluationCompDict = copy.deepcopy(dict(compDict))
@@ -569,11 +667,9 @@ def evaluateImplementedPathway(
             if compName not in decisions or ip < 0:
                 continue
             year = evaluationEsM.investmentPeriodNames[ip]
-            value = decisions[compName].get(year, {}).get(loc, 0.0)
-            # solver noise must neither be negative nor exceed a capacity limit
-            if not value > 0:
-                value = 0.0
-            commisVar[loc, compName, ip].fix(round(value, _STOCK_COMMISSIONING_DIGITS))
+            commisVar[loc, compName, ip].fix(
+                float(decisions[compName].get(year, {}).get(loc, 0.0))
+            )
     evaluationEsM.optimize(
         declaresOptimizationProblem=False,
         timeSeriesAggregation=timeSeriesAggregation,
@@ -697,8 +793,10 @@ def sequentialStochasticOptimization(
         |br| * the default value is None
     :type optimizeSettings: dict or None
 
-    :param stockCommissioningThreshold: capacity below which a window's commissioning is
-        not handed over as stock
+    :param stockCommissioningThreshold: capacity a component's implemented commissioning of
+        a year, summed over the locations, has to exceed to be handed over as stock
+        (negative values, which are solver noise, count as zero). Stored in the results, so
+        that :func:`evaluateImplementedPathway` fixes exactly what was handed over.
         |br| * the default value is 1e-5
     :type stockCommissioningThreshold: positive float
 
@@ -852,6 +950,9 @@ def sequentialStochasticOptimization(
                 implementedCommissioning=implementedCommissioning,
                 results=results,
                 convergence=results.convergence,
+                terminationCondition=(results.convergence or {}).get(
+                    "terminationCondition"
+                ),
             )
         )
         # equal in all scenarios, so any of them carries the first-stage decisions
@@ -860,4 +961,6 @@ def sequentialStochasticOptimization(
 
     if not keepWindowResults:
         windows[-1].results = None
-    return SequentialStochasticResults(windows)
+    return SequentialStochasticResults(
+        windows, stockCommissioningThreshold=stockCommissioningThreshold
+    )

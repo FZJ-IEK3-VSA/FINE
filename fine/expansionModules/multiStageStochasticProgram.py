@@ -1142,13 +1142,17 @@ def _checkSolverStatus(solverResults):
     :param solverResults: the results object returned by the solver
     :type solverResults: pyomo SolverResults instance or None
 
-    :raises RuntimeError: if the solver did not report an optimal solution
+    :raises RuntimeError: if the extensive form is infeasible or unbounded
+
+    :return: the solver's termination condition, e.g. "optimal", or None if the solver
+        reported none
+    :rtype: string or None
     """
     if solverResults is None or not hasattr(solverResults, "solver"):
-        return
+        return None
     terminationCondition = solverResults.solver.termination_condition
     if terminationCondition == opt.TerminationCondition.optimal:
-        return
+        return str(terminationCondition)
     if terminationCondition in (
         opt.TerminationCondition.infeasible,
         opt.TerminationCondition.infeasibleOrUnbounded,
@@ -1165,6 +1169,7 @@ def _checkSolverStatus(solverResults):
         f"(termination condition: {terminationCondition}). The results are those of the "
         "best solution found so far."
     )
+    return str(terminationCondition)
 
 
 def _designVariableSignature(esM):
@@ -1431,8 +1436,10 @@ class StochasticOptimizationResults:
         ``convergenceMetric`` and ``convergenceThreshold`` (mpi-sppy's mean absolute
         deviation from xbar and its threshold, in the model's units), ``maxDeviation`` and
         ``maxRelativeDeviation`` (the largest deviation of a non-anticipative variable from
-        xbar, over all scenarios). For the extensive form ``converged`` is True and
-        ``stopReason`` is "extensiveForm".
+        xbar, over all scenarios). For the extensive form ``converged`` is True,
+        ``stopReason`` is "extensiveForm" and ``terminationCondition`` is the solver's
+        termination condition ("optimal", or e.g. "maxTimeLimit" for a solve that ended
+        with a feasible but not provably optimal solution, which also warns).
         |br| * the default value is None
     :type convergence: dict or None
     """
@@ -1785,8 +1792,11 @@ def optimizeMultiStageStochastic(
         solverResults = solverObject.solve_extensive_form(
             solver_options=None if efSolverOptions is None else dict(efSolverOptions)
         )
-        _checkSolverStatus(solverResults)
-        convergence = {"converged": True, "stopReason": "extensiveForm"}
+        convergence = {
+            "converged": True,
+            "stopReason": "extensiveForm",
+            "terminationCondition": _checkSolverStatus(solverResults),
+        }
     else:
         convergenceMetric, _, _ = solverObject.ph_main()
 

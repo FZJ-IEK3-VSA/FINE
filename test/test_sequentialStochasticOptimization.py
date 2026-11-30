@@ -305,7 +305,12 @@ def test_the_deterministic_last_window_covers_the_remaining_years(
     assert last.objectiveValue == pytest.approx(
         last.results.scenarioModels[last.tree.scenarioNames[0]].pyM.Obj()
     )
-    assert last.convergence == {"converged": True, "stopReason": "deterministic"}
+    assert last.convergence == {
+        "converged": True,
+        "stopReason": "deterministic",
+        "terminationCondition": "optimal",
+    }
+    assert last.terminationCondition == "optimal"
 
 
 def test_aggregation_without_reduction_matches_full_resolution():
@@ -358,9 +363,10 @@ def test_the_implemented_decisions_become_the_stock_of_the_next_window(extendRun
             for compName in ("Wind", "GasTurbine", "Grid"):
                 stock = esM.getComponent(compName).stockCommissioning or {}
                 for year in previous.implementedYears:
+                    # solver noise below zero is no commissioning
                     expected = _previousCommissioning(
                         _scenarioModels(previous)[0], compName, year
-                    )
+                    ).clip(lower=0)
                     if expected.sum() > 1e-5:
                         pd.testing.assert_series_equal(
                             stock[year].sort_index(),
@@ -523,11 +529,142 @@ def test_fixing_a_perfect_foresight_solution_reproduces_its_objective():
 
 def test_the_evaluation_fixes_the_implemented_decisions(extendRun):
     results, _ = extendRun
+    assert results.stockCommissioningThreshold == 1e-5
     evaluation = sso.evaluateImplementedPathway(pathwayEsM(), results, solver=SOLVER)
     assert list(evaluation.investmentPeriodNames) == list(range(2020, 2026))
     solved = _allCommissioning(evaluation)
     for key, value in results.implementedCommissioning.items():
-        assert solved[key] == pytest.approx(max(value, 0.0), abs=1e-6), key
+        assert solved[key] == pytest.approx(max(value, 0.0), abs=1e-5), key
+
+
+def _tinyWindEsM():
+    """Wind in the north may only get a tiny commissioning in 2020 and none in 2021, wind
+    in the south none in both years: far below the hand-over threshold, so the first
+    window's 2020 wind is not handed over. The second window then builds wind in the north
+    up to its capacityMax of 80.
+
+    The first window sizes its 2020 gas turbines to what the tiny wind leaves of the peak
+    demand, so without it they fall short by about 2e-6 GW. Load shedding, as in a study
+    model, covers that.
+    """
+    years = [START_YEAR + i for i in range(10)]
+
+    def bound(north, south):
+        return pd.Series({"north": north, "south": south})
+
+    esM = pathwayEsM(
+        windKwargs={
+            "commissioningMin": {
+                year: bound(5e-6 if year == 2020 else 0.0, 0.0) for year in years
+            },
+            "commissioningMax": {
+                year: (
+                    bound(5e-6 if year == 2020 else 0.0, 0.0)
+                    if year in (2020, 2021)
+                    else bound(1000.0, 1000.0)
+                )
+                for year in years
+            },
+        }
+    )
+    esM.add(
+        fn.Source(
+            esM,
+            name="LoadShedding",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            commodityCost=3e-3,
+        )
+    )
+    return esM
+
+
+def test_the_evaluation_fixes_what_the_windows_handed_over():
+    """The first window commissions 5e-6 of wind in the north in 2020, which is not handed
+    over, and the second builds wind there up to capacityMax in 2022. Fixing the raw 5e-6
+    as well would exceed capacityMax by more than the solver's feasibility tolerance.
+    """
+    results = _run(_tinyWindEsM(), lastYear=2025)
+    first, second, last = results.windows
+    assert first.implementedCommissioning[
+        ("SourceSinkModel", "Wind", "north", 2020)
+    ] == pytest.approx(5e-6, rel=1e-3)
+    assert second.implementedCommissioning[
+        ("SourceSinkModel", "Wind", "north", 2022)
+    ] == pytest.approx(80.0)
+
+    evaluation = sso.evaluateImplementedPathway(_tinyWindEsM(), results, solver=SOLVER)
+
+    # every fixed decision of the years the last window got as stock is that stock
+    solved = _allCommissioning(evaluation)
+    for scenarioEsM in _scenarioModels(last):
+        for compName in ("Wind", "GasTurbine", "Grid"):
+            stock = scenarioEsM.getComponent(compName).stockCommissioning or {}
+            for (modelingClass, name, loc, year), value in solved.items():
+                if name != compName or year >= last.startYear:
+                    continue
+                expected = stock[year][loc] if year in stock else 0.0
+                assert value == expected, (name, loc, year)
+    assert solved[("SourceSinkModel", "Wind", "north", 2020)] == 0.0
+    assert pyomo.value(evaluation.pyM.cap_srcSnk["north", "Wind", 2]) == pytest.approx(
+        80.0
+    )
+
+
+def test_the_evaluation_takes_the_threshold_of_the_run(extendRun):
+    results, _ = extendRun
+    with pytest.raises(ValueError, match="differs from the threshold"):
+        sso.evaluateImplementedPathway(
+            pathwayEsM(), results, solver=SOLVER, stockCommissioningThreshold=1e-3
+        )
+
+
+def test_the_evaluation_of_a_dict_applies_the_given_threshold():
+    """Of a plain dict, a component-year whose sum is not above the threshold is fixed to
+    zero everywhere, negative values are fixed to zero, the rest as given.
+    """
+    perfectForesight = pathwayEsM(3)
+    perfectForesight.optimize(solver=SOLVER)
+    decisions = _allCommissioning(perfectForesight)
+    gridNorthSouth2021 = ("TransmissionModel", "Grid", "north_south", 2021)
+    assert decisions[gridNorthSouth2021] > 1.0
+    decisions[gridNorthSouth2021] += 1e-12
+    # perfect foresight builds no gas turbines in 2021: 4e-4 per location sums to less
+    # than the threshold
+    turbineKeys = [
+        ("ConversionModel", "GasTurbine", loc, 2021) for loc in ("north", "south")
+    ]
+    assert all(abs(decisions[key]) < 1e-9 for key in turbineKeys)
+    for key in turbineKeys:
+        decisions[key] = 4e-4
+
+    evaluation = sso.evaluateImplementedPathway(
+        pathwayEsM(3), decisions, solver=SOLVER, stockCommissioningThreshold=1e-3
+    )
+    solved = _allCommissioning(evaluation)
+    assert solved[gridNorthSouth2021] == round(decisions[gridNorthSouth2021], 10)
+    assert all(solved[key] == 0.0 for key in turbineKeys)
+    # with the default threshold of 1e-5 they count
+    evaluation = sso.evaluateImplementedPathway(pathwayEsM(3), decisions, solver=SOLVER)
+    solved = _allCommissioning(evaluation)
+    assert all(solved[key] == 4e-4 for key in turbineKeys)
+
+
+def test_the_hand_over_rule():
+    """Per component and year: negative and missing values are zero, a sum over the
+    locations not above the threshold is no commissioning, the rest is rounded.
+    """
+    rule = sso._implementedStock
+    handedOver = rule(
+        pd.Series({"a": 2.0 + 1e-13, "b": -9e-7, "c": float("nan")}), 1e-5
+    )
+    pd.testing.assert_series_equal(
+        handedOver, pd.Series({"a": 2.0, "b": 0.0, "c": 0.0})
+    )
+    assert rule(pd.Series({"a": 6e-6, "b": 4e-6}), 1e-5) is None
+    # a negative value does not lift a sum over the threshold, nor push it below
+    assert rule(pd.Series({"a": 1.1e-5, "b": -5e-6}), 1e-5) is not None
+    assert rule(pd.Series({"a": 1e-5, "b": 0.0}), 1e-5) is None
 
 
 def test_the_evaluation_needs_the_first_years_without_gaps(extendRun):
@@ -610,9 +747,24 @@ def _uncappedWindEsM():
 def test_every_window_records_its_convergence(extendRun):
     results, _ = extendRun
     assert all(
-        window.convergence == {"converged": True, "stopReason": "extensiveForm"}
+        window.convergence
+        == {
+            "converged": True,
+            "stopReason": "extensiveForm",
+            "terminationCondition": "optimal",
+        }
         for window in results.windows
     )
+    assert all(window.terminationCondition == "optimal" for window in results.windows)
+    assert results.suboptimalWindows == []
+
+
+def test_a_window_not_solved_to_optimality_is_listed(extendRun):
+    results, _ = extendRun
+    windows = copy.copy(results.windows)
+    windows[1] = copy.copy(windows[1])
+    windows[1].terminationCondition = "maxTimeLimit"
+    assert sso.SequentialStochasticResults(windows).suboptimalWindows == [windows[1]]
 
 
 def test_a_window_whose_progressive_hedging_has_not_converged_stops_the_run():
@@ -633,3 +785,6 @@ def test_a_window_that_has_not_converged_is_recorded_on_request():
     convergence = results.windows[0].convergence
     assert convergence["converged"] is False
     assert convergence["stopReason"] == "iterationLimit"
+    # progressive hedging has no single solve to report a termination condition of
+    assert results.windows[0].terminationCondition is None
+    assert results.suboptimalWindows == []

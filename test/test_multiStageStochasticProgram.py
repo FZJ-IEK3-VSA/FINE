@@ -9,10 +9,12 @@ investment periods, so the second stage covers two investment periods.
 
 import copy
 import warnings
+from types import SimpleNamespace
 
 import pandas as pd
 import pyomo.environ as pyomo
 import pytest
+from pyomo.opt import TerminationCondition
 
 import fine as fn
 from fine.utils import ImplementedSolvers
@@ -672,6 +674,23 @@ def test_ef_scenario_results_are_processed(efResults):
 def test_ef_counts_as_converged(efResults):
     assert efResults.converged
     assert efResults.convergence["stopReason"] == "extensiveForm"
+    assert efResults.convergence["terminationCondition"] == "optimal"
+
+
+def test_a_suboptimal_ef_solve_warns_and_returns_its_termination_condition():
+    def solverResults(condition):
+        return SimpleNamespace(solver=SimpleNamespace(termination_condition=condition))
+
+    assert (
+        mssp._checkSolverStatus(solverResults(TerminationCondition.optimal))
+        == "optimal"
+    )
+    with pytest.warns(UserWarning, match="not solved to optimality"):
+        condition = mssp._checkSolverStatus(
+            solverResults(TerminationCondition.maxTimeLimit)
+        )
+    assert condition == "maxTimeLimit"
+    assert mssp._checkSolverStatus(None) is None
 
 
 def test_ef_passes_solver_options_to_the_solver(tmp_path):
