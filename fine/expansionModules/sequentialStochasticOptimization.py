@@ -305,25 +305,30 @@ def _implementedStock(commissioning, stockCommissioningThreshold):
 
     The one rule for both the hand-over to the next window (:func:`_handOverStock`) and
     :func:`evaluateImplementedPathway`, so that the evaluation fixes exactly the capacity
-    the windows built on. Solver noise is removed in two steps: negative values (a
-    commissioning variable is nonnegative, so they are noise within the solver's
-    tolerances) and missing ones become zero, and a commissioning whose sum over the
-    locations is not above the threshold is no commissioning at all. The rest is rounded
-    to _STOCK_COMMISSIONING_DIGITS, since the stock checks of utils warn about the full
+    the windows built on. Solver noise is removed per location (connection for 2-dim
+    components): a value not above the threshold becomes zero, which covers missing
+    values and negative ones (a commissioning variable is nonnegative, so they are noise
+    within the solver's tolerances). Tiny values left in a stock would end up as
+    right-hand sides of order 1e-10 in the next window and strain the solver's numerics.
+    If no location is left, nothing is handed over. The rest is rounded to
+    _STOCK_COMMISSIONING_DIGITS, since the stock checks of utils warn about the full
     float64 precision of a solved commissioning.
 
     :param commissioning: the commissioning of every location (1-dim) or connection
         (2-dim) of the component in one year
     :type commissioning: pd.Series
 
-    :param stockCommissioningThreshold: capacity the sum over the locations has to exceed
+    :param stockCommissioningThreshold: capacity a location's commissioning has to exceed
     :type stockCommissioningThreshold: positive float
 
     :return: the handed-over commissioning, or None if nothing is handed over
     :rtype: pd.Series or None
     """
-    commissioning = commissioning.astype(float).fillna(0.0).clip(lower=0.0)
-    if not commissioning.sum() > stockCommissioningThreshold:
+    commissioning = commissioning.astype(float).fillna(0.0)
+    commissioning = commissioning.where(
+        commissioning > stockCommissioningThreshold, 0.0
+    )
+    if not (commissioning > 0.0).any():
         return None
     return commissioning.round(_STOCK_COMMISSIONING_DIGITS)
 
@@ -543,9 +548,9 @@ def evaluateImplementedPathway(
     decisions are not fixed, they follow from the commissioning.
 
     The decisions are fixed to what the windows handed over as stock, by the rule of the
-    hand-over: per component and year, negative values become zero, a commissioning whose
-    sum over the locations is not above ``stockCommissioningThreshold`` becomes zero
-    everywhere, and the rest is rounded to 10 digits. Fixing the raw solver values instead
+    hand-over: per component, year and location, a value not above
+    ``stockCommissioningThreshold`` (including negative ones) becomes zero, and the rest is
+    rounded to 10 digits. Fixing the raw solver values instead
     would add capacity the later windows did not know about, and push a later window that
     built up to a capacity limit over it.
 
@@ -579,8 +584,8 @@ def evaluateImplementedPathway(
         |br| * the default value is None
     :type optimizeSettings: dict or None
 
-    :param stockCommissioningThreshold: capacity a component's commissioning of a year,
-        summed over the locations, has to exceed to count (see above). For a
+    :param stockCommissioningThreshold: capacity a component's commissioning of a year in
+        a location has to exceed to count (see above). For a
         SequentialStochasticResults instance, the threshold of its run is taken; passing a
         different one raises an error. For a dict it defaults to 1e-5, the default of
         :func:`sequentialStochasticOptimization`; pass the run's value if it used another.
@@ -794,9 +799,10 @@ def sequentialStochasticOptimization(
     :type optimizeSettings: dict or None
 
     :param stockCommissioningThreshold: capacity a component's implemented commissioning of
-        a year, summed over the locations, has to exceed to be handed over as stock
-        (negative values, which are solver noise, count as zero). Stored in the results, so
-        that :func:`evaluateImplementedPathway` fixes exactly what was handed over.
+        a year in a location (connection for 2-dim components) has to exceed to be handed
+        over as stock; smaller values, including the negative ones that are solver noise,
+        become zero. Stored in the results, so that :func:`evaluateImplementedPathway`
+        fixes exactly what was handed over.
         |br| * the default value is 1e-5
     :type stockCommissioningThreshold: positive float
 

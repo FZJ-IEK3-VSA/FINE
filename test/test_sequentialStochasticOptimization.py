@@ -537,11 +537,15 @@ def test_the_evaluation_fixes_the_implemented_decisions(extendRun):
         assert solved[key] == pytest.approx(max(value, 0.0), abs=1e-5), key
 
 
-def _tinyWindEsM():
+def _tinyWindEsM(southWind2020=0.0):
     """Wind in the north may only get a tiny commissioning in 2020 and none in 2021, wind
     in the south none in both years: far below the hand-over threshold, so the first
     window's 2020 wind is not handed over. The second window then builds wind in the north
     up to its capacityMax of 80.
+
+    With southWind2020, wind in the south gets exactly that commissioning in 2020, so the
+    component-year as a whole is above the threshold and only the tiny value in the north
+    is dropped.
 
     The first window sizes its 2020 gas turbines to what the tiny wind leaves of the peak
     demand, so without it they fall short by about 2e-6 GW. Load shedding, as in a study
@@ -552,16 +556,17 @@ def _tinyWindEsM():
     def bound(north, south):
         return pd.Series({"north": north, "south": south})
 
+    def bound2020(year):
+        if year == 2020:
+            return bound(5e-6, southWind2020)
+        return bound(0.0, 0.0)
+
     esM = pathwayEsM(
         windKwargs={
-            "commissioningMin": {
-                year: bound(5e-6 if year == 2020 else 0.0, 0.0) for year in years
-            },
+            "commissioningMin": {year: bound2020(year) for year in years},
             "commissioningMax": {
                 year: (
-                    bound(5e-6 if year == 2020 else 0.0, 0.0)
-                    if year in (2020, 2021)
-                    else bound(1000.0, 1000.0)
+                    bound2020(year) if year in (2020, 2021) else bound(1000.0, 1000.0)
                 )
                 for year in years
             },
@@ -611,6 +616,36 @@ def test_the_evaluation_fixes_what_the_windows_handed_over():
     )
 
 
+def test_a_tiny_value_in_one_location_is_not_handed_over():
+    """The first window commissions 5e-6 of wind in the north and 3 in the south in 2020.
+    The component-year is handed over, but only with the south: a stock of 5e-6 would
+    become a right-hand side of that order in the later windows. The evaluation fixes the
+    same.
+    """
+    results = _run(_tinyWindEsM(southWind2020=3.0), lastYear=2025)
+    first, second, last = results.windows
+    assert first.implementedCommissioning[
+        ("SourceSinkModel", "Wind", "north", 2020)
+    ] == pytest.approx(5e-6, rel=1e-3)
+    assert first.implementedCommissioning[
+        ("SourceSinkModel", "Wind", "south", 2020)
+    ] == pytest.approx(3.0)
+
+    for window in (second, last):
+        for scenarioEsM in _scenarioModels(window):
+            stock = scenarioEsM.getComponent("Wind").stockCommissioning
+            assert stock[2020]["north"] == 0.0
+            assert stock[2020]["south"] == pytest.approx(3.0)
+
+    evaluation = sso.evaluateImplementedPathway(
+        _tinyWindEsM(southWind2020=3.0), results, solver=SOLVER
+    )
+    solved = _allCommissioning(evaluation)
+    stock = next(iter(_scenarioModels(last))).getComponent("Wind").stockCommissioning
+    for loc in ("north", "south"):
+        assert solved[("SourceSinkModel", "Wind", loc, 2020)] == stock[2020][loc]
+
+
 def test_the_evaluation_takes_the_threshold_of_the_run(extendRun):
     results, _ = extendRun
     with pytest.raises(ValueError, match="differs from the threshold"):
@@ -620,8 +655,8 @@ def test_the_evaluation_takes_the_threshold_of_the_run(extendRun):
 
 
 def test_the_evaluation_of_a_dict_applies_the_given_threshold():
-    """Of a plain dict, a component-year whose sum is not above the threshold is fixed to
-    zero everywhere, negative values are fixed to zero, the rest as given.
+    """Of a plain dict, a value not above the threshold in a location is fixed to zero,
+    the rest as given.
     """
     perfectForesight = pathwayEsM(3)
     perfectForesight.optimize(solver=SOLVER)
@@ -629,8 +664,8 @@ def test_the_evaluation_of_a_dict_applies_the_given_threshold():
     gridNorthSouth2021 = ("TransmissionModel", "Grid", "north_south", 2021)
     assert decisions[gridNorthSouth2021] > 1.0
     decisions[gridNorthSouth2021] += 1e-12
-    # perfect foresight builds no gas turbines in 2021: 4e-4 per location sums to less
-    # than the threshold
+    # perfect foresight builds no gas turbines in 2021: 4e-4 per location is below the
+    # threshold
     turbineKeys = [
         ("ConversionModel", "GasTurbine", loc, 2021) for loc in ("north", "south")
     ]
@@ -651,18 +686,25 @@ def test_the_evaluation_of_a_dict_applies_the_given_threshold():
 
 
 def test_the_hand_over_rule():
-    """Per component and year: negative and missing values are zero, a sum over the
-    locations not above the threshold is no commissioning, the rest is rounded.
+    """Per component, year and location: a value not above the threshold (negative,
+    missing, tiny) is zero; a component-year without any location left is no
+    commissioning; the rest is rounded.
     """
     rule = sso._implementedStock
     handedOver = rule(
-        pd.Series({"a": 2.0 + 1e-13, "b": -9e-7, "c": float("nan")}), 1e-5
+        pd.Series({"a": 2.0 + 1e-13, "b": -9e-7, "c": float("nan"), "d": 2e-10}), 1e-5
     )
     pd.testing.assert_series_equal(
-        handedOver, pd.Series({"a": 2.0, "b": 0.0, "c": 0.0})
+        handedOver, pd.Series({"a": 2.0, "b": 0.0, "c": 0.0, "d": 0.0})
+    )
+    # values just above the threshold are kept as they are, up to the rounding
+    pd.testing.assert_series_equal(
+        rule(pd.Series({"a": 1.2e-5, "b": 3e-6}), 1e-5),
+        pd.Series({"a": 1.2e-5, "b": 0.0}),
     )
     assert rule(pd.Series({"a": 6e-6, "b": 4e-6}), 1e-5) is None
-    # a negative value does not lift a sum over the threshold, nor push it below
+    # the threshold applies per location: many tiny values do not add up to a stock
+    assert rule(pd.Series({loc: 9e-6 for loc in "abcdef"}), 1e-5) is None
     assert rule(pd.Series({"a": 1.1e-5, "b": -5e-6}), 1e-5) is not None
     assert rule(pd.Series({"a": 1e-5, "b": 0.0}), 1e-5) is None
 
