@@ -889,13 +889,15 @@ def test_ip_parameters_with_empty_periods_to_dataset_and_back(
 def test_esm_to_datasets_with_processed_values(minimal_test_esM):
     esm_original = minimal_test_esM
 
-    xr_dss = xrIO.convertOptimizationInputToDatasets(
-        esm_original, useProcessedValues=True
-    )
+    # useProcessedValues was removed from convertOptimizationInputToDatasets/exportToDict:
+    # Transmission properties are now always preprocessed (preprocess2dimData), which is
+    # what this test originally verified under useProcessedValues=True. The per-investment-
+    # period ".0" suffix is also gone, since this value doesn't vary by investment period.
+    xr_dss = xrIO.convertOptimizationInputToDatasets(esm_original)
     assert (
         xr_dss.get("Input")
         .get("Transmission")
-        .get("Pipelines")["0d_investPerCapacity.0"]
+        .get("Pipelines")["0d_investPerCapacity"]
         .item()
         == 0.177
     )
