@@ -123,7 +123,9 @@ def termParts(esM, term):
             f"({type(mdl).__name__}). Variables of this class: {available}"
         )
 
-    utils.output(f"    Adding {kind} of '{comp}' (weight {weight}) ...", esM.verboseLogLevel, 0)
+    utils.output(
+        f"    Adding {kind} of '{comp}' (weight {weight}) ...", esM.verboseLogLevel, 0
+    )
 
     def weightOf(idx):
         if idx[1] != comp:
@@ -166,7 +168,9 @@ def allVariableParts(esM, objSpec, includeOperation):
     kinds = ("capacity",) + (operationKinds if includeOperation else ())
     parts = []
     for mdl in esM.componentModelingDict.values():
-        utils.output(f"    Adding variables of {type(mdl).__name__} ...", esM.verboseLogLevel, 0)
+        utils.output(
+            f"    Adding variables of {type(mdl).__name__} ...", esM.verboseLogLevel, 0
+        )
         for kind in kinds:
             varName = varPatterns[kind].format(mdl.abbrvName)
             var = pyM.find_component(varName)
@@ -224,7 +228,9 @@ def setMGAObjective(esM, objSpec):
     )
 
     if pyM.find_component("Obj") is not None:
-        utils.output("    Removing previous objective function ...", esM.verboseLogLevel, 0)
+        utils.output(
+            "    Removing previous objective function ...", esM.verboseLogLevel, 0
+        )
         pyM.del_component("Obj")
 
     parts = objectiveParts(esM, objSpec)
@@ -233,7 +239,9 @@ def setMGAObjective(esM, objSpec):
         esM.verboseLogLevel,
         0,
     )
-    pyM.Obj = pyo.Objective(expr=pyo.quicksum(parts), sense=pyoSense)  # keep FINE's name "Obj"
+    pyM.Obj = pyo.Objective(
+        expr=pyo.quicksum(parts), sense=pyoSense
+    )  # keep FINE's name "Obj"
     utils.output(
         f"  MGA objective function declared ({time.perf_counter() - t0:.1f} s).",
         esM.verboseLogLevel,
@@ -257,7 +265,9 @@ def addCostSlackConstraint(esM, costExpr, optimalCost, slack):
     # abs() keeps the bound correct if the optimum is negative (e.g. export revenues)
     pyM.mgaCostConstraint = pyo.Constraint(expr=costExpr <= bound)
     utils.output(
-        f"Cost constraint declared ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+        f"Cost constraint declared ({time.perf_counter() - t0:.1f} s).",
+        esM.verboseLogLevel,
+        0,
     )
 
 
@@ -294,17 +304,23 @@ def writeExcel(esM, outputDir, fileStem, excelKwargs):
     """Write the current esM results with FINE's writeOptimizationOutputToExcel."""
     t0 = time.perf_counter()
     outputFileName = Path(outputDir) / safeName(fileStem)
-    utils.output(f"  Writing results to Excel: {outputFileName}.xlsx ...", esM.verboseLogLevel, 0)
+    utils.output(
+        f"  Writing results to Excel: {outputFileName}.xlsx ...", esM.verboseLogLevel, 0
+    )
     writeOptimizationOutputToExcel(
         esM, outputFileName=str(outputFileName), **excelKwargs
     )
     utils.output(
-        f"  Excel file written ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+        f"  Excel file written ({time.perf_counter() - t0:.1f} s).",
+        esM.verboseLogLevel,
+        0,
     )
     return str(outputFileName) + ".xlsx"
 
 
-def writeNetCDF(esM, filePath, groupPrefix, status, cost, mgaObjective, overwriteExisting):
+def writeNetCDF(
+    esM, filePath, groupPrefix, status, cost, mgaObjective, overwriteExisting
+):
     """Write the current esM results, plus MGA metadata, into one group of a shared netCDF file.
 
     Several alternatives (and the cost-optimal solution) can share one file, each under
@@ -313,7 +329,9 @@ def writeNetCDF(esM, filePath, groupPrefix, status, cost, mgaObjective, overwrit
     """
     t0 = time.perf_counter()
     utils.output(
-        f"  Writing results to netCDF: {filePath} [{groupPrefix}] ...", esM.verboseLogLevel, 0
+        f"  Writing results to netCDF: {filePath} [{groupPrefix}] ...",
+        esM.verboseLogLevel,
+        0,
     )
     writeEnergySystemModelToNetCDF(
         esM,
@@ -329,7 +347,9 @@ def writeNetCDF(esM, filePath, groupPrefix, status, cost, mgaObjective, overwrit
         grp.mgaCost = cost
         grp.mgaObjective = mgaObjective if mgaObjective is not None else float("nan")
     utils.output(
-        f"  netCDF group written ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+        f"  netCDF group written ({time.perf_counter() - t0:.1f} s).",
+        esM.verboseLogLevel,
+        0,
     )
     return str(filePath)
 
@@ -571,7 +591,9 @@ def runMGA(
 
     utils.output("=" * 70, esM.verboseLogLevel, 0)
     utils.output(
-        f"MGA run: slack {spec['slack']:.1%}, {nObj} alternative(s)", esM.verboseLogLevel, 0
+        f"MGA run: slack {spec['slack']:.1%}, {nObj} alternative(s)",
+        esM.verboseLogLevel,
+        0,
     )
     utils.output("=" * 70, esM.verboseLogLevel, 0)
 
@@ -580,7 +602,9 @@ def runMGA(
         # 0) model set-up: declare (and solve, unless the optimal cost is already known)
         if esM.pyM is None:
             if optimalCost is None and esM.objectiveValue is not None:
-                optimalCost = esM.objectiveValue  # known from an imported/previous model
+                optimalCost = (
+                    esM.objectiveValue
+                )  # known from an imported/previous model
             if optimalCost is not None:
                 utils.output(
                     "Declaring the optimization problem (optimal cost known, "
@@ -589,13 +613,17 @@ def runMGA(
                     0,
                 )
                 esM.declareOptimizationProblem(
-                    timeSeriesAggregation=optimizeKwargs.get("timeSeriesAggregation", False),
+                    timeSeriesAggregation=optimizeKwargs.get(
+                        "timeSeriesAggregation", False
+                    ),
                     relaxIsBuiltBinary=optimizeKwargs.get("relaxIsBuiltBinary", False),
                     relevanceThreshold=optimizeKwargs.get("relevanceThreshold", None),
                 )
             else:
                 utils.output(
-                    "Declaring and solving the cost-optimal problem ...", esM.verboseLogLevel, 0
+                    "Declaring and solving the cost-optimal problem ...",
+                    esM.verboseLogLevel,
+                    0,
                 )
                 esM.optimize(declaresOptimizationProblem=True, **optimizeKwargs)
                 _checkOptimal(esM, "The cost-optimal problem")
@@ -604,7 +632,9 @@ def runMGA(
         if not firstRun:
             # a previous runMGA call replaced Obj: restore the cost objective
             utils.output(
-                "Restoring the cost objective of a previous MGA run ...", esM.verboseLogLevel, 0
+                "Restoring the cost objective of a previous MGA run ...",
+                esM.verboseLogLevel,
+                0,
             )
             _restoreCostObjective(esM, costExpr)
 
@@ -622,14 +652,20 @@ def runMGA(
                 0,
             )
         elif reuseCostOptimal:
-            utils.output("Accessing the cost-optimal solution ...", esM.verboseLogLevel, 0)
+            utils.output(
+                "Accessing the cost-optimal solution ...", esM.verboseLogLevel, 0
+            )
             costStatus = "reused"
         else:
             utils.output("Solving the cost-optimal problem ...", esM.verboseLogLevel, 0)
             esM.optimize(declaresOptimizationProblem=False, **optimizeKwargs)
             costStatus = _checkOptimal(esM, "The cost-optimal problem")
         optimalCost = providedCost if providedCost is not None else pyo.value(costExpr)
-        utils.output(f"Cost-optimal solution: total cost = {optimalCost:.6g}", esM.verboseLogLevel, 0)
+        utils.output(
+            f"Cost-optimal solution: total cost = {optimalCost:.6g}",
+            esM.verboseLogLevel,
+            0,
+        )
         results = {
             "costOptimal": {
                 "cost": optimalCost,
@@ -646,12 +682,20 @@ def runMGA(
                 )
             if save_mga_results_in_netcdf:
                 results["costOptimal"]["netcdfFile"] = writeNetCDF(
-                    esM, netcdfPath, "costOptimal", costStatus, optimalCost, None, netcdfFileFresh
+                    esM,
+                    netcdfPath,
+                    "costOptimal",
+                    costStatus,
+                    optimalCost,
+                    None,
+                    netcdfFileFresh,
                 )
                 netcdfFileFresh = False
 
         # 2) near-optimal cost constraint
-        utils.output("Adding the near-optimal cost constraint ...", esM.verboseLogLevel, 0)
+        utils.output(
+            "Adding the near-optimal cost constraint ...", esM.verboseLogLevel, 0
+        )
         addCostSlackConstraint(esM, costExpr, optimalCost, spec["slack"])
 
         # 3) + 4) one solve per MGA objective, reusing the declared model
@@ -659,7 +703,9 @@ def runMGA(
         for i, objSpec in enumerate(spec["objectives"], start=1):
             tObj = time.perf_counter()
             utils.output("-" * 70, esM.verboseLogLevel, 0)
-            utils.output(f"Alternative {i}/{nObj}: '{objSpec['name']}'", esM.verboseLogLevel, 0)
+            utils.output(
+                f"Alternative {i}/{nObj}: '{objSpec['name']}'", esM.verboseLogLevel, 0
+            )
             setMGAObjective(esM, objSpec)
 
             utils.output("  Solving MGA problem ...", esM.verboseLogLevel, 0)
@@ -695,7 +741,10 @@ def runMGA(
             }
             if save_mga_results_in_excel:
                 results[objSpec["name"]]["excelFile"] = writeExcel(
-                    esM, excelOutputDir, f"{excelFilePrefix}_{objSpec['name']}", excelKwargs
+                    esM,
+                    excelOutputDir,
+                    f"{excelFilePrefix}_{objSpec['name']}",
+                    excelKwargs,
                 )
             if save_mga_results_in_netcdf:
                 results[objSpec["name"]]["netcdfFile"] = writeNetCDF(
@@ -724,6 +773,10 @@ def runMGA(
                 esM.objectiveValue = None
 
     utils.output("=" * 70, esM.verboseLogLevel, 0)
-    utils.output(f"MGA run finished in {time.perf_counter() - tStart:.1f} s.", esM.verboseLogLevel, 0)
+    utils.output(
+        f"MGA run finished in {time.perf_counter() - tStart:.1f} s.",
+        esM.verboseLogLevel,
+        0,
+    )
     utils.output("=" * 70, esM.verboseLogLevel, 0)
     return results
