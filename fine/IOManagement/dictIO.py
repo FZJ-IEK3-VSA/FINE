@@ -47,6 +47,10 @@ def exportToDict(esM, useTSAvalues=False):
         if arg != "self":
             esmDict[arg] = getattr(esM, arg)
 
+    # Not a constructor argument, but needed so a reloaded esM can skip re-solving the
+    # cost-optimal problem (e.g. in fn.runMGA); popped again in importFromDict.
+    esmDict["objectiveValue"] = esM.objectiveValue
+
     compDict = utilsIO.PowerDict()
     if esM.isTimeSeriesDataClustered:
         logger.info("Reconstructing timeseries from TSA")
@@ -152,7 +156,10 @@ def importFromDict(esmDict, compDict):
 
     :return: esM - EnergySystemModel instance in which the optimized model is held
     """
+    esmDict = dict(esmDict)
+    objectiveValue = esmDict.pop("objectiveValue", None)
     esM = fn.EnergySystemModel(**esmDict)
+    esM.objectiveValue = objectiveValue
 
     # add components
     for classname in compDict:
