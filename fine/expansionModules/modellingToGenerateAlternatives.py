@@ -1,18 +1,8 @@
-import os
-import re
-import time
-from pathlib import Path
-
-from fine.IOManagement.standardIO import writeOptimizationOutputToExcel
-import pyomo.environ as pyo
-from pyomo.opt import SolverStatus as opt_SolverStatus
-from pyomo.opt import TerminationCondition as opt_TerminationCondition
-
-"""
-Modeling to Generate Alternatives (MGA) on top of ETHOS.FINE.
+"""Modeling to Generate Alternatives (MGA) on top of ETHOS.FINE.
 
 Workflow
-  1. Solve the cost-optimal problem with esM.optimize().
+  1. Solve the cost-optimal problem with esM.optimize() (skipped if the optimal cost is
+     already known, e.g. given explicitly or restored from a netCDF-loaded esM).
   2. Add a constraint: total cost <= optimal cost + slack * |optimal cost|.
   3. Replace FINE's cost objective with a weighted sum of capacity / operation
      variables (minimized or maximized).
@@ -21,13 +11,21 @@ Workflow
   Operation variables are aggregated to annual sums (period occurrences and
   number of years are taken into account, so time series aggregation works).
 
-  persistent=True (Gurobi only)
-  The default path re-solves with esM.optimize(), which hands the complete
-  Pyomo model to Gurobi again for every alternative. With persistent=True the
-  model is transferred to a gurobi_persistent instance once; for every
-  alternative only the objective is replaced (and the cost constraint is
-  added once). For large models this saves the transfer time per alternative.
+  Before returning, the cost objective is restored and the near-optimal cost
+  constraint is removed, so esM is left in the same state esM.optimize() would.
 """
+
+import re
+import time
+import warnings
+from pathlib import Path
+
+import pyomo.environ as pyo
+from netCDF4 import Dataset as NCDataset
+
+from fine import utils
+from fine.IOManagement.standardIO import writeOptimizationOutputToExcel
+from fine.IOManagement.xarrayIO import writeEnergySystemModelToNetCDF
 
 varPatterns = {
     "capacity": "cap_{}",
@@ -37,6 +35,17 @@ varPatterns = {
 }
 operationKinds = ("operation", "charge", "discharge")
 selections = ("custom", "allCapacity", "allCapacityAndOperation")
+senses = {
+    "max": pyo.maximize,
+    "maximize": pyo.maximize,
+    "min": pyo.minimize,
+    "minimize": pyo.minimize,
+}
+
+
+def safeName(name):
+    """Filesystem- and netCDF-group-safe version of a name."""
+    return re.sub(r"[^\w\-]+", "_", name)
 
 
 # --------------------------------------------------------------------------- #
@@ -91,6 +100,16 @@ def termParts(esM, term):
     if kind not in varPatterns:
         raise KeyError(f"Unknown variable '{kind}'. Use one of {list(varPatterns)}.")
 
+    if ips is not None:
+        nameToIndex = {name: i for i, name in enumerate(esM.investmentPeriodNames)}
+        unknown = sorted(set(ips) - set(nameToIndex))
+        if unknown:
+            raise ValueError(
+                f"Unknown investment period(s) {unknown} in term {term}; "
+                f"valid periods are {list(esM.investmentPeriodNames)}."
+            )
+        ips = {nameToIndex[y] for y in ips}
+
     mdl = esM.componentModelingDict[esM.componentNames[comp]]
     var = pyM.find_component(varPatterns[kind].format(mdl.abbrvName))
     if var is None:
@@ -104,7 +123,7 @@ def termParts(esM, term):
             f"({type(mdl).__name__}). Variables of this class: {available}"
         )
 
-    print(f"    Adding {kind} of '{comp}' (weight {weight}) ...", flush=True)
+    utils.output(f"    Adding {kind} of '{comp}' (weight {weight}) ...", esM.verboseLogLevel, 0)
 
     def weightOf(idx):
         if idx[1] != comp:
@@ -147,7 +166,7 @@ def allVariableParts(esM, objSpec, includeOperation):
     kinds = ("capacity",) + (operationKinds if includeOperation else ())
     parts = []
     for mdl in esM.componentModelingDict.values():
-        print(f"    Adding variables of {type(mdl).__name__} ...", flush=True)
+        utils.output(f"    Adding variables of {type(mdl).__name__} ...", esM.verboseLogLevel, 0)
         for kind in kinds:
             varName = varPatterns[kind].format(mdl.abbrvName)
             var = pyM.find_component(varName)
@@ -194,27 +213,31 @@ def setMGAObjective(esM, objSpec):
     pyM = esM.pyM
     t0 = time.perf_counter()
     sense = objSpec.get("sense", "max")
+    pyoSense = senses.get(sense.lower())
+    if pyoSense is None:
+        raise ValueError(f"sense must be one of {sorted(senses)}, got '{sense}'.")
     selection = objSpec.get("variableSelection", "custom")
-    print(
+    utils.output(
         f"  Declaring MGA objective function ({sense}, variableSelection='{selection}') ...",
-        flush=True,
+        esM.verboseLogLevel,
+        0,
     )
 
     if pyM.find_component("Obj") is not None:
-        print("    Removing previous objective function ...", flush=True)
+        utils.output("    Removing previous objective function ...", esM.verboseLogLevel, 0)
         pyM.del_component("Obj")
 
     parts = objectiveParts(esM, objSpec)
-    print(
-        f"    Building objective expression from {len(parts)} variables ...", flush=True
+    utils.output(
+        f"    Building objective expression from {len(parts)} variables ...",
+        esM.verboseLogLevel,
+        0,
     )
-    pyoSense = pyo.maximize if sense.lower().startswith("max") else pyo.minimize
-    pyM.Obj = pyo.Objective(
-        expr=pyo.quicksum(parts), sense=pyoSense
-    )  # keep FINE's name "Obj"
-    print(
+    pyM.Obj = pyo.Objective(expr=pyo.quicksum(parts), sense=pyoSense)  # keep FINE's name "Obj"
+    utils.output(
         f"  MGA objective function declared ({time.perf_counter() - t0:.1f} s).",
-        flush=True,
+        esM.verboseLogLevel,
+        0,
     )
 
 
@@ -223,42 +246,96 @@ def addCostSlackConstraint(esM, costExpr, optimalCost, slack):
     pyM = esM.pyM
     t0 = time.perf_counter()
     bound = optimalCost + slack * abs(optimalCost)
-    print(
+    utils.output(
         f"Declaring cost constraint: total cost <= {bound:.6g} "
         f"(optimal cost {optimalCost:.6g}, slack {slack:.1%}) ...",
-        flush=True,
+        esM.verboseLogLevel,
+        0,
     )
     if pyM.find_component("mgaCostConstraint") is not None:
         pyM.del_component("mgaCostConstraint")
     # abs() keeps the bound correct if the optimum is negative (e.g. export revenues)
     pyM.mgaCostConstraint = pyo.Constraint(expr=costExpr <= bound)
-    print(f"Cost constraint declared ({time.perf_counter() - t0:.1f} s).", flush=True)
+    utils.output(
+        f"Cost constraint declared ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+    )
 
 
 def _snapshot(esM, **summaryKwargs):
-    """Copy the summaries, because every solve overwrites them in esM."""
-    print("  Collecting optimization summaries ...", flush=True)
+    """Copy the summaries, because every solve overwrites them in esM.
+
+    One summary per modeling class for a single-investment-period model (the common
+    case), keyed by investment period name for a model with several investment periods
+    (one getOptimizationSummary call only ever returns one period's data).
+    """
+    summaryKwargs = dict(summaryKwargs)
+    summaryKwargs.pop("ip", None)  # investment periods are now handled automatically
+    utils.output("  Collecting optimization summaries ...", esM.verboseLogLevel, 0)
+    ips = esM.investmentPeriodNames
+    if len(ips) == 1:
+        return {
+            name: esM.getOptimizationSummary(
+                name, ip=ips[0], outputLevel=2, **summaryKwargs
+            ).copy()
+            for name in esM.componentModelingDict
+        }
     return {
-        name: esM.getOptimizationSummary(name, outputLevel=2, **summaryKwargs).copy()
-        for name in esM.componentModelingDict
+        ip: {
+            name: esM.getOptimizationSummary(
+                name, ip=ip, outputLevel=2, **summaryKwargs
+            ).copy()
+            for name in esM.componentModelingDict
+        }
+        for ip in ips
     }
 
 
 def writeExcel(esM, outputDir, fileStem, excelKwargs):
     """Write the current esM results with FINE's writeOptimizationOutputToExcel."""
     t0 = time.perf_counter()
-    safeStem = re.sub(r"[^\w\-]+", "_", fileStem)  # file-system safe name
-    outputFileName = Path(outputDir) / safeStem
-    print(f"  Writing results to Excel: {outputFileName}.xlsx ...", flush=True)
+    outputFileName = Path(outputDir) / safeName(fileStem)
+    utils.output(f"  Writing results to Excel: {outputFileName}.xlsx ...", esM.verboseLogLevel, 0)
     writeOptimizationOutputToExcel(
         esM, outputFileName=str(outputFileName), **excelKwargs
     )
-    print(f"  Excel file written ({time.perf_counter() - t0:.1f} s).", flush=True)
+    utils.output(
+        f"  Excel file written ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+    )
     return str(outputFileName) + ".xlsx"
 
 
+def writeNetCDF(esM, filePath, groupPrefix, status, cost, mgaObjective, overwriteExisting):
+    """Write the current esM results, plus MGA metadata, into one group of a shared netCDF file.
+
+    Several alternatives (and the cost-optimal solution) can share one file, each under
+    its own groupPrefix; the file (and groupPrefix) stays readable with
+    fine.IOManagement.xarrayIO.readNetCDFtoEnergySystemModel.
+    """
+    t0 = time.perf_counter()
+    utils.output(
+        f"  Writing results to netCDF: {filePath} [{groupPrefix}] ...", esM.verboseLogLevel, 0
+    )
+    writeEnergySystemModelToNetCDF(
+        esM,
+        outputFilePath=str(filePath),
+        overwriteExisting=overwriteExisting,
+        groupPrefix=groupPrefix,
+    )
+    # Stamped on the groupPrefix group itself (not "Parameters"), so these MGA-specific
+    # attributes aren't swept into esM's generic Parameters attrs on read.
+    with NCDataset(filePath, "a") as root:
+        grp = root[groupPrefix]
+        grp.mgaStatus = status
+        grp.mgaCost = cost
+        grp.mgaObjective = mgaObjective if mgaObjective is not None else float("nan")
+    utils.output(
+        f"  netCDF group written ({time.perf_counter() - t0:.1f} s).", esM.verboseLogLevel, 0
+    )
+    return str(filePath)
+
+
 # --------------------------------------------------------------------------- #
-# Cost objective bookkeeping (shared by both solve paths)
+# Cost objective bookkeeping
 # --------------------------------------------------------------------------- #
 def _costExpression(esM):
     """Return FINE's cost expression and whether the model is still in its original state.
@@ -285,148 +362,15 @@ def _restoreCostObjective(esM, costExpr):
     pyM.Obj = pyo.Objective(expr=costExpr, sense=pyo.minimize)
 
 
-# --------------------------------------------------------------------------- #
-# Persistent Gurobi path
-# --------------------------------------------------------------------------- #
-optimizeDefaults = {
-    "timeSeriesAggregation": False,
-    "relaxIsBuiltBinary": False,
-    "logFileName": "",
-    "threads": 3,
-    "solver": "gurobi",
-    "timeLimit": None,
-    "optimizationSpecs": "",
-    "warmstart": False,
-    "relevanceThreshold": None,
-}
-
-
-def _optimizeSettings(optimizeKwargs):
-    """Fill the esM.optimize keyword arguments with FINE's defaults."""
-    unknown = (
-        set(optimizeKwargs) - set(optimizeDefaults) - {"includePerformanceSummary"}
-    )
-    if unknown:
-        raise TypeError(
-            f"Unknown optimize arguments for persistent=True: {sorted(unknown)}"
+def _checkOptimal(esM, label):
+    """Raise if the last solve of esM did not reach optimality."""
+    status = esM.solverSpecs.get("terminationCondition", "")
+    if status != "optimal":
+        raise RuntimeError(
+            f"{label} did not solve to optimality (status: '{status}'); "
+            "MGA alternatives require a valid cost-optimal baseline."
         )
-    settings = {**optimizeDefaults, **optimizeKwargs}
-    settings.pop("includePerformanceSummary", None)
-    if settings["solver"] != "gurobi":
-        raise ValueError(
-            f"persistent=True requires solver='gurobi', got '{settings['solver']}'."
-        )
-    return settings
-
-
-def _createPersistentSolver(esM, settings):
-    """Create a gurobi_persistent instance with the same options esM.optimize would set."""
-    wlsaccessid = os.environ.get("WLSACCESSID", "")
-    wlssecret = os.environ.get("WLSSECRET", "")
-    licenseid = os.environ.get("LICENSEID", "")
-    if wlsaccessid and wlssecret and licenseid:
-        # same WLS handling as esM.optimize, via Pyomo's managed Gurobi environment
-        opt = pyo.SolverFactory(
-            "gurobi_persistent",
-            manage_env=True,
-            options={
-                "WLSACCESSID": wlsaccessid,
-                "WLSSECRET": wlssecret,
-                "LICENSEID": int(licenseid),
-            },
-        )
-    else:
-        opt = pyo.SolverFactory("gurobi_persistent")
-
-    specs = settings["optimizationSpecs"] or ""
-    if "LogToConsole=" not in specs and esM.verboseLogLevel == 2:
-        specs += " LogToConsole=0"
-    optionString = f"Threads={settings['threads']} {specs}"
-    if settings["logFileName"]:
-        optionString += f" logfile={settings['logFileName']}"
-    opt.set_options(optionString)
-    if settings["timeLimit"] is not None:
-        opt.options["timelimit"] = settings["timeLimit"]
-    return opt
-
-
-def _solvePersistent(esM, opt, settings, label, acceptSuboptimal=True):
-    """Solve the model held by the persistent solver and run FINE's post-processing.
-
-    Gurobi's barrier sometimes stalls very close to the optimum and reports
-    SUBOPTIMAL (status 13). Pyomo then does not load the solution and FINE
-    generates no output, so the summaries silently keep the values of the
-    previous solve. With acceptSuboptimal=True such a solution is loaded and
-    post-processed like an optimal one, and a warning with the remaining
-    primal-dual gap is printed. Returns (solverInfo, statusText).
-    """
-    # stores the optimize settings in esM.solverSpecs, like esM.optimize does
-    timeStart, _, _ = esM._prepareOptimization(
-        False,  # declaresOptimizationProblem
-        settings["relaxIsBuiltBinary"],
-        settings["timeSeriesAggregation"],
-        settings["logFileName"],
-        settings["threads"],
-        "gurobi",
-        settings["timeLimit"],
-        settings["optimizationSpecs"],
-        settings["warmstart"],
-        settings["relevanceThreshold"],
-        False,  # includePerformanceSummary
-    )
-    print(f"  Solving ({label}, persistent Gurobi) ...", flush=True)
-    solverInfo = opt.solve(
-        tee=True, warmstart=settings["warmstart"], load_solutions=False
-    )
-    esM.solverSpecs["solvetime"] = time.time() - timeStart
-    esM.solverSpecs["solver"] = "gurobi_persistent"
-
-    grbModel = opt._solver_model
-    grbStatus = grbModel.Status  # 2 = OPTIMAL, 13 = SUBOPTIMAL
-    statusText = {2: "optimal", 13: "suboptimal"}.get(
-        grbStatus, f"gurobi status {grbStatus}"
-    )
-
-    if grbStatus == 13 and acceptSuboptimal and grbModel.SolCount > 0:
-        primal = grbModel.ObjVal
-        try:  # not available for every LP / Gurobi version
-            dual = grbModel.ObjBound
-            gapText = f"relative gap {abs(primal - dual) / max(abs(primal), 1e-10):.1e}"
-        except Exception:
-            gapText = "gap: see the last barrier iteration in the Gurobi log"
-        print(
-            f"  WARNING: '{label}' ended SUBOPTIMAL (barrier stalled). Accepting the solution: "
-            f"objective {primal:.8g}, {gapText}.",
-            flush=True,
-        )
-        solverInfo.solver.status = opt_SolverStatus.ok
-        solverInfo.solver.termination_condition = opt_TerminationCondition.optimal
-        statusText = f"suboptimal (accepted; {gapText})"
-    elif grbStatus == 13:
-        print(
-            f"  WARNING: '{label}' ended SUBOPTIMAL and acceptSuboptimal=False: "
-            "no solution loaded, the summaries keep the previous values.",
-            flush=True,
-        )
-
-    if solverInfo.solver.termination_condition == opt_TerminationCondition.optimal:
-        opt.load_vars()
-        dual = esM.pyM.find_component("dual")
-        if dual is not None and isinstance(dual, pyo.Suffix) and dual.import_enabled():
-            try:
-                opt.load_duals()
-            except Exception as e:  # duals are optional for the summaries
-                print(f"  Note: duals could not be loaded ({e}).", flush=True)
-    else:
-        print(
-            f"  WARNING: '{label}' did not solve ({statusText}); "
-            "the summaries keep the values of the previous solve.",
-            flush=True,
-        )
-
-    esM._runPostprocessing(solverInfo, timeStart)
-    esM.solverSpecs["mgaSolveStatus"] = statusText
-    return solverInfo, statusText
+    return status
 
 
 # --------------------------------------------------------------------------- #
@@ -439,11 +383,11 @@ def runMGA(
     save_mga_results_in_excel=False,
     excelOutputDir="mga_results",
     excelFilePrefix="MGA",
-    excelKwargs={"optSumOutputLevel": 2, "optValOutputLevel": 2},
-    persistent=False,
-    solverModelFile=None,
+    excelKwargs=None,
+    save_mga_results_in_netcdf=False,
+    netcdfOutputDir="mga_results",
+    netcdfFileName="MGA_results.nc",
     optimalCost=None,
-    acceptSuboptimal=True,
     **optimizeKwargs,
 ):
     """Solve cost-optimal, then each MGA objective in spec["objectives"].
@@ -455,11 +399,11 @@ def runMGA(
         ``spec`` has two top-level keys:
 
         - ``"slack"``: allowed relative cost increase over the cost-optimal
-          solution (e.g. ``0.10`` for 10 %).
-        - ``"objectives"``: a list of MGA objectives. Each entry describes one
-          alternative to generate; to generate several alternatives, add
-          several objectives (e.g. with varying weights). Every objective is
-          a dictionary with a ``"name"``, a ``"sense"`` (``"min"`` or
+          solution (e.g. ``0.10`` for 10 %). Must be >= 0.
+        - ``"objectives"``: a list of MGA objectives (unique ``"name"``values).
+          Each entry describes one alternative to generate; to generate several
+          alternatives, add several objectives (e.g. with varying weights). Every
+          objective is a dictionary with a ``"name"``, a ``"sense"`` (``"min"`` or
           ``"max"``), and a ``"variableSelection"`` that selects which
           variables make up the objective. Three selections are available,
           shown below as examples (a), (b), and (c).
@@ -536,7 +480,10 @@ def runMGA(
 
     :type spec: dictionary
 
-    : param summaryKwargs: summaryKwargs are passed to getOptimizationSummary (e.g. ip=2030)
+    :param summaryKwargs: passed to getOptimizationSummary for every investment period
+        (e.g. outputLevel is always 2; summaryKwargs could override other keyword
+        arguments). ``ip`` is ignored if given, since investment periods are handled
+        automatically.
 
         |br| * the default value is None
     :type summaryKwargs: dictionary
@@ -544,7 +491,8 @@ def runMGA(
     :param save_mga_results_in_excel: if True, the cost-optimal solution and every MGA
         alternative are written with fn.writeOptimizationOutputToExcel to
         <excelOutputDir>/<excelFilePrefix>_costOptimal.xlsx and
-        <excelOutputDir>/<excelFilePrefix>_<objective name>.xlsx
+        <excelOutputDir>/<excelFilePrefix>_<objective name>.xlsx. Skipped for an
+        alternative whose solve did not reach optimality.
 
         |br| * the default value is False
     :type save_mga_results_in_excel: boolean
@@ -561,130 +509,127 @@ def runMGA(
 
     :param excelKwargs: passed to writeOptimizationOutputToExcel
 
-       |br| * the default value is {"optSumOutputLevel": 2, "optValOutputLevel": 2}
+       |br| * the default value is None (writeOptimizationOutputToExcel's own defaults apply)
     :type excelKwargs: dictionary
 
-    :param persistent: if True, the model is transferred to a gurobi_persistent solver
-        instance once and every MGA alternative only replaces the objective function.
-        If False, every alternative is solved with esM.optimize(), which transfers the
-        complete model to the solver again. Requires solver="gurobi".
-
-        * esM already optimized (cost-optimal solution available): the solution is reused,
-          the model is transferred once and only the alternatives are solved.
-        * esM declared but not optimized, or not declared at all: the problem is declared
-          if necessary and the cost-optimal solution is computed with the persistent solver.
+    :param save_mga_results_in_netcdf: if True, the cost-optimal solution and every MGA
+        alternative are written to one shared netCDF file at
+        <netcdfOutputDir>/<netcdfFileName>, one group per solution (named "costOptimal"
+        or after the objective's name), readable with
+        fine.IOManagement.xarrayIO.readNetCDFtoEnergySystemModel(filePath,
+        groupPrefix=<group name>). Each group additionally carries its solver status,
+        total cost and MGA objective value as netCDF attributes (mgaStatus, mgaCost,
+        mgaObjective). Skipped for an alternative whose solve did not reach optimality.
 
         |br| * the default value is False
-    :type persistent: boolean
+    :type save_mga_results_in_netcdf: boolean
 
-    :param solverModelFile: only with persistent=True. If given, the Gurobi model is written
-        to this file right after the transfer (e.g. "model.mps.bz2"), so that it can be solved
-        or tuned outside Python (gurobi_cl, gurobipy.read).
+    :param netcdfOutputDir: defines <netcdfOutputDir> of the output netCDF file
 
-        |br| * the default value is None
-    :type solverModelFile: string
+        |br| * the default value is "mga_results"
+    :type netcdfOutputDir: string
+
+    :param netcdfFileName: defines <netcdfFileName> of the output netCDF file
+
+        |br| * the default value is "MGA_results.nc"
+    :type netcdfFileName: string
 
     :param optimalCost: cost-optimal objective value of exactly this model (e.g. stored after an
-        earlier cost-optimal run). If given, the cost-optimal solve is skipped and this value is
-        used for the near-optimal cost constraint; results["costOptimal"]["summary"] is then None.
+        earlier cost-optimal run, or automatically picked up from esM.objectiveValue of a
+        model loaded with fine.IOManagement.xarrayIO.readNetCDFtoEnergySystemModel). If
+        given (or already known this way), the cost-optimal solve is skipped and this
+        value is used for the near-optimal cost constraint;
+        results["costOptimal"]["summary"] is then None.
 
         |br| * the default value is None
     :type optimalCost: float
 
-    :param acceptSuboptimal: only with persistent=True. If Gurobi's barrier ends SUBOPTIMAL
-        (stalled close to the optimum), load and post-process that solution anyway and print the
-        remaining primal-dual gap. Without this the summaries would silently keep the values of the
-        previous solve. The status of every solve is stored in results[name]["status"].
-
-        |br| * the default value is True
-    :type acceptSuboptimal: boolean
-
     :param optimizeKwargs: optimizeKwargs are passed to esM.optimize (solver, timeSeriesAggregation, ...).
-        With persistent=True the same arguments are used for the persistent solver.
 
        |br| * the default value is {}
     :type optimizeKwargs: dictionary
 
     """
     tStart = time.perf_counter()
+    if spec["slack"] < 0:
+        raise ValueError(f"slack must be >= 0, got {spec['slack']}.")
+    names = [objSpec["name"] for objSpec in spec["objectives"]]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"Objective names must be unique, duplicated: {duplicates}.")
+
     summaryKwargs = summaryKwargs or {}
     excelKwargs = excelKwargs or {}
     if save_mga_results_in_excel:
         Path(excelOutputDir).mkdir(parents=True, exist_ok=True)
+    netcdfPath = Path(netcdfOutputDir) / netcdfFileName
+    if save_mga_results_in_netcdf:
+        Path(netcdfOutputDir).mkdir(parents=True, exist_ok=True)
+    netcdfFileFresh = True  # the first netCDF write of this call may clear a stale file
     optimizeKwargs.pop("declaresOptimizationProblem", None)
-    if solverModelFile and not persistent:
-        raise ValueError("solverModelFile requires persistent=True.")
     nObj = len(spec["objectives"])
 
-    print("=" * 70, flush=True)
-    print(
-        f"MGA run: slack {spec['slack']:.1%}, {nObj} alternative(s)"
-        + (", persistent Gurobi" if persistent else ""),
-        flush=True,
+    utils.output("=" * 70, esM.verboseLogLevel, 0)
+    utils.output(
+        f"MGA run: slack {spec['slack']:.1%}, {nObj} alternative(s)", esM.verboseLogLevel, 0
     )
-    if save_mga_results_in_excel:
-        print(f"Excel output enabled: {Path(excelOutputDir).resolve()}", flush=True)
-    print("=" * 70, flush=True)
+    utils.output("=" * 70, esM.verboseLogLevel, 0)
 
-    opt = None
+    costExpr = None
     try:
-        # 0) model and solver set-up
-        if persistent:
-            settings = _optimizeSettings(optimizeKwargs)
-            if esM.pyM is None:
-                print("Declaring optimization problem ...", flush=True)
-                esM.declareOptimizationProblem(
-                    timeSeriesAggregation=settings["timeSeriesAggregation"],
-                    relaxIsBuiltBinary=settings["relaxIsBuiltBinary"],
-                    relevanceThreshold=settings["relevanceThreshold"],
+        # 0) model set-up: declare (and solve, unless the optimal cost is already known)
+        if esM.pyM is None:
+            if optimalCost is None and esM.objectiveValue is not None:
+                optimalCost = esM.objectiveValue  # known from an imported/previous model
+            if optimalCost is not None:
+                utils.output(
+                    "Declaring the optimization problem (optimal cost known, "
+                    "cost-optimal solve skipped) ...",
+                    esM.verboseLogLevel,
+                    0,
                 )
-        elif esM.pyM is None:
-            # nothing declared yet: declare and solve cost-optimal with esM.optimize
-            print("Declaring and solving the cost-optimal problem ...", flush=True)
-            esM.optimize(declaresOptimizationProblem=True, **optimizeKwargs)
+                esM.declareOptimizationProblem(
+                    timeSeriesAggregation=optimizeKwargs.get("timeSeriesAggregation", False),
+                    relaxIsBuiltBinary=optimizeKwargs.get("relaxIsBuiltBinary", False),
+                    relevanceThreshold=optimizeKwargs.get("relevanceThreshold", None),
+                )
+            else:
+                utils.output(
+                    "Declaring and solving the cost-optimal problem ...", esM.verboseLogLevel, 0
+                )
+                esM.optimize(declaresOptimizationProblem=True, **optimizeKwargs)
+                _checkOptimal(esM, "The cost-optimal problem")
 
         costExpr, firstRun = _costExpression(esM)
         if not firstRun:
             # a previous runMGA call replaced Obj: restore the cost objective
-            print("Restoring the cost objective of a previous MGA run ...", flush=True)
+            utils.output(
+                "Restoring the cost objective of a previous MGA run ...", esM.verboseLogLevel, 0
+            )
             _restoreCostObjective(esM, costExpr)
 
         # cost-optimal solution can be reused if esM was optimized and nothing was changed since
         reuseCostOptimal = firstRun and esM.objectiveValue is not None
 
-        if persistent:
-            print("Transferring the model to Gurobi (once) ...", flush=True)
-            t0 = time.perf_counter()
-            opt = _createPersistentSolver(esM, settings)
-            opt.set_instance(esM.pyM)
-            print(f"Model transferred ({time.perf_counter() - t0:.1f} s).", flush=True)
-            if solverModelFile:
-                print(f"Writing Gurobi model to {solverModelFile} ...", flush=True)
-                opt._solver_model.write(str(solverModelFile))
-
         # 1) cost-optimal solution
         providedCost = optimalCost
         costStatus = "provided"
         if providedCost is not None:
-            print(
+            utils.output(
                 f"Using the provided cost-optimal value {providedCost:.6g} "
                 "(cost-optimal solve skipped) ...",
-                flush=True,
+                esM.verboseLogLevel,
+                0,
             )
         elif reuseCostOptimal:
-            print("Accessing the cost-optimal solution ...", flush=True)
+            utils.output("Accessing the cost-optimal solution ...", esM.verboseLogLevel, 0)
             costStatus = "reused"
         else:
-            print("Solving the cost-optimal problem ...", flush=True)
-            if persistent:
-                _, costStatus = _solvePersistent(
-                    esM, opt, settings, "cost-optimal", acceptSuboptimal
-                )
-            else:
-                esM.optimize(declaresOptimizationProblem=False, **optimizeKwargs)
-                costStatus = esM.solverSpecs.get("terminationCondition", "")
+            utils.output("Solving the cost-optimal problem ...", esM.verboseLogLevel, 0)
+            esM.optimize(declaresOptimizationProblem=False, **optimizeKwargs)
+            costStatus = _checkOptimal(esM, "The cost-optimal problem")
         optimalCost = providedCost if providedCost is not None else pyo.value(costExpr)
-        print(f"Cost-optimal solution: total cost = {optimalCost:.6g}", flush=True)
+        utils.output(f"Cost-optimal solution: total cost = {optimalCost:.6g}", esM.verboseLogLevel, 0)
         results = {
             "costOptimal": {
                 "cost": optimalCost,
@@ -694,41 +639,53 @@ def runMGA(
                 else _snapshot(esM, **summaryKwargs),
             }
         }
-        if save_mga_results_in_excel and providedCost is None:
-            results["costOptimal"]["excelFile"] = writeExcel(
-                esM, excelOutputDir, f"{excelFilePrefix}_costOptimal", excelKwargs
-            )
+        if providedCost is None:
+            if save_mga_results_in_excel:
+                results["costOptimal"]["excelFile"] = writeExcel(
+                    esM, excelOutputDir, f"{excelFilePrefix}_costOptimal", excelKwargs
+                )
+            if save_mga_results_in_netcdf:
+                results["costOptimal"]["netcdfFile"] = writeNetCDF(
+                    esM, netcdfPath, "costOptimal", costStatus, optimalCost, None, netcdfFileFresh
+                )
+                netcdfFileFresh = False
 
         # 2) near-optimal cost constraint
-        print("Adding the near-optimal cost constraint ...", flush=True)
+        utils.output("Adding the near-optimal cost constraint ...", esM.verboseLogLevel, 0)
         addCostSlackConstraint(esM, costExpr, optimalCost, spec["slack"])
-        if persistent:
-            opt.add_constraint(esM.pyM.mgaCostConstraint)
 
         # 3) + 4) one solve per MGA objective, reusing the declared model
-        print("Solving MGA alternatives ...", flush=True)
+        utils.output("Solving MGA alternatives ...", esM.verboseLogLevel, 0)
         for i, objSpec in enumerate(spec["objectives"], start=1):
             tObj = time.perf_counter()
-            print("-" * 70, flush=True)
-            print(f"Alternative {i}/{nObj}: '{objSpec['name']}'", flush=True)
+            utils.output("-" * 70, esM.verboseLogLevel, 0)
+            utils.output(f"Alternative {i}/{nObj}: '{objSpec['name']}'", esM.verboseLogLevel, 0)
             setMGAObjective(esM, objSpec)
 
-            if persistent:
-                opt.set_objective(esM.pyM.Obj)  # only the objective changes in Gurobi
-                _, status = _solvePersistent(
-                    esM, opt, settings, objSpec["name"], acceptSuboptimal
+            utils.output("  Solving MGA problem ...", esM.verboseLogLevel, 0)
+            esM.optimize(declaresOptimizationProblem=False, **optimizeKwargs)
+            status = esM.solverSpecs.get("terminationCondition", "")
+
+            if status != "optimal":
+                warnings.warn(
+                    f"MGA alternative '{objSpec['name']}' did not solve to optimality "
+                    f"(status: '{status}'); no results recorded for it."
                 )
-            else:
-                print("  Solving MGA problem ...", flush=True)
-                esM.optimize(declaresOptimizationProblem=False, **optimizeKwargs)
-                status = esM.solverSpecs.get("terminationCondition", "")
+                results[objSpec["name"]] = {
+                    "cost": None,
+                    "status": status,
+                    "mgaObjective": None,
+                    "summary": None,
+                }
+                continue
 
             cost = pyo.value(costExpr)
             mgaValue = pyo.value(esM.pyM.Obj)
-            print(
+            utils.output(
                 f"  MGA objective value = {mgaValue:.6g}, total cost = {cost:.6g} "
                 f"({(cost - optimalCost) / abs(optimalCost):+.2%} vs. cost-optimal)",
-                flush=True,
+                esM.verboseLogLevel,
+                0,
             )
             results[objSpec["name"]] = {
                 "cost": cost,
@@ -738,20 +695,35 @@ def runMGA(
             }
             if save_mga_results_in_excel:
                 results[objSpec["name"]]["excelFile"] = writeExcel(
-                    esM,
-                    excelOutputDir,
-                    f"{excelFilePrefix}_{objSpec['name']}",
-                    excelKwargs,
+                    esM, excelOutputDir, f"{excelFilePrefix}_{objSpec['name']}", excelKwargs
                 )
-            print(
+            if save_mga_results_in_netcdf:
+                results[objSpec["name"]]["netcdfFile"] = writeNetCDF(
+                    esM,
+                    netcdfPath,
+                    safeName(objSpec["name"]),
+                    status,
+                    cost,
+                    mgaValue,
+                    netcdfFileFresh,
+                )
+                netcdfFileFresh = False
+            utils.output(
                 f"Alternative '{objSpec['name']}' done ({time.perf_counter() - tObj:.1f} s).",
-                flush=True,
+                esM.verboseLogLevel,
+                0,
             )
     finally:
-        if opt is not None and hasattr(opt, "close"):
-            opt.close()  # releases the Gurobi model (and environment, if managed)
+        # Leave esM as esM.optimize() would: cost objective active, no MGA constraint,
+        # objectiveValue matching whatever solution is currently loaded in pyM.
+        if costExpr is not None:
+            _restoreCostObjective(esM, costExpr)
+            try:
+                esM.objectiveValue = pyo.value(costExpr)
+            except Exception:
+                esM.objectiveValue = None
 
-    print("=" * 70, flush=True)
-    print(f"MGA run finished in {time.perf_counter() - tStart:.1f} s.", flush=True)
-    print("=" * 70, flush=True)
+    utils.output("=" * 70, esM.verboseLogLevel, 0)
+    utils.output(f"MGA run finished in {time.perf_counter() - tStart:.1f} s.", esM.verboseLogLevel, 0)
+    utils.output("=" * 70, esM.verboseLogLevel, 0)
     return results

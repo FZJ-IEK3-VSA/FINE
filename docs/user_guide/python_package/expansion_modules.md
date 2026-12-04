@@ -23,3 +23,10 @@ system models multiple times or can be applied in the pre- and post-processing o
     options:
         show_root_heading: true
         show_source: false
+
+## Modelling to Generate Alternatives
+
+::: fine.expansionModules.modellingToGenerateAlternatives
+    options:
+        show_root_heading: true
+        show_source: false

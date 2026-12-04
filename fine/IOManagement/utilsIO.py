@@ -368,9 +368,13 @@ def processXarrayAttributes(xarray_dataset):
             else:
                 xarray_dataset.attrs[attr_name] = set(attr_value)
 
-        # sometimes ints are converted to numpy numbers while saving, but these should strictly be ints
-        elif isinstance(attr_value, np.number):
+        # sometimes ints are converted to numpy integers while saving, but these should
+        # strictly be ints (np.number also matches floats, e.g. objectiveValue, which
+        # must not be truncated)
+        elif isinstance(attr_value, np.integer):
             xarray_dataset.attrs[attr_name] = int(attr_value)
+        elif isinstance(attr_value, np.floating):
+            xarray_dataset.attrs[attr_name] = float(attr_value)
 
         # convert string values
         elif isinstance(attr_value, str):

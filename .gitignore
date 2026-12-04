@@ -14,8 +14,7 @@ __pycache__/
 .vscode/
 build/
 .venv/
-examples/12_Modelling_to_Generate_Alternatives/OutputData
-bkp
+examples/13_Modelling_to_Generate_Alternatives/mga_results/
 site/
 
 # auto-copied example notebooks (generated during mkdocs build)

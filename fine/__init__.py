@@ -21,7 +21,7 @@ from .expansionModules.optimizeTSAmultiStage import (
     optimizeTSAmultiStage,
 )
 from .expansionModules.transformationPath import optimizeSimpleMyopic
-from .expansionModules.fine_mga import runMGA
+from .expansionModules.modellingToGenerateAlternatives import runMGA
 from .utils import ImplementedSolvers
 
 # Re-exported so that the ETHOS.TSAM 4.x aggregation can be configured without a

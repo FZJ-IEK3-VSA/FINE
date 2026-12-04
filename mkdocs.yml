@@ -176,6 +176,7 @@ nav:
           - "08 Stochastic Optimization": "examples/08_Stochastic_Optimization/08_Stochastic Optimization.ipynb"
           - "09 Perfect Foresight": examples/09_PerfectForesight/09_perfectForesight_example.ipynb
           - "10 Partload": examples/10_Partload/10_Partload_Example.ipynb
+          - "13 Modelling to Generate Alternatives": examples/13_Modelling_to_Generate_Alternatives/13_modelling_to_generate_alternatives.ipynb
 
     - Integrated Software: integrated_software.md
     - Further Reading: further_reading.md
