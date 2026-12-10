@@ -677,7 +677,9 @@ def add2dVariableToDict(
     # NOTE: In FINE, a check is made to make sure that locationalEligibility indices matches indices of other
     # attributes. Removing 0 values ensures the match. If all are 0s, empty series is fed in, leading to error.
     # Therefore, if series is empty, the variable is not added.
-    series = series[series > 0]
+    # NaN values are kept: the writer fills location pairs without a connection with 0, so NaN only
+    # appears for a connection with a NaN value, e.g. in an investment period without capacityFix.
+    series = series[(series > 0) | series.isna()]
 
     if not len(series.index) == 0:
         class_name = component.split("; ")[0]
@@ -776,9 +778,68 @@ def add0dVariableToDict(component_dict, comp_var_xr, component, variable):
         key_list = getKeyHierarchyOfNestedDict(variable)
         key_list[0] = key_list[0][3:]
 
-        setInDict(component_dict[class_name][comp_name], key_list, var_value.item())
+        # NaN is restored as None: the writer writes unset entries of nested
+        # parameters as None, which NetCDF stores as NaN
+        value = None if pd.isnull(var_value) else var_value.item()
+
+        setInDict(component_dict[class_name][comp_name], key_list, value)
 
     return component_dict
+
+
+def meltConnectionColumns(sub):
+    """Turn a 2-dim ``(Component, locationIn) x locationOut`` frame (no time axis) into the
+    1-dim companion shape ``Component x "locationIn_locationOut"`` used e.g. by
+    ``ComponentModel._rawResults1dim`` (connection strings following
+    ``ComponentModel._connectionLocationMap``'s ``"locIn_locOut"`` convention).
+
+    :param sub: frame with a ``(Component, locationIn)`` index and ``locationOut`` columns.
+    :type sub: pandas.DataFrame
+
+    :return: frame indexed by ``Component`` with one column per connection string that
+        holds a value (column axis named ``location``, as in the frames ``optimize()``
+        builds).
+    :rtype: pandas.DataFrame
+    """
+    # dropna: pandas 3 keeps NaN cells when stacking, which would add a column for every
+    # location pair, including (loc, loc), that has no connection.
+    stacked = sub.stack().dropna()
+    locIn = stacked.index.get_level_values("locationIn").astype(str)
+    locOut = stacked.index.get_level_values("locationOut").astype(str)
+    connection = locIn + "_" + locOut
+    component = stacked.index.get_level_values("Component")
+    return pd.Series(
+        stacked.values,
+        index=pd.MultiIndex.from_arrays(
+            [component, connection], names=["Component", "location"]
+        ),
+    ).unstack("location")
+
+
+def mergeConnectionIndexLevels(frame):
+    """Merge a time-dependent frame's ``locationIn``/``locationOut`` index levels into a
+    single ``"locationIn_locationOut"`` connection-string level, keeping any other levels
+    (e.g. ``component``) and the ``time`` columns untouched. Used to derive the 1-dim
+    companion of a 2-dim time-dependent raw result (e.g. transmission's ``operation``).
+
+    :param frame: frame with ``locationIn``/``locationOut`` among its index levels.
+    :type frame: pandas.DataFrame
+
+    :return: frame with ``locationIn``/``locationOut`` replaced by a single ``connection``
+        level, in the position ``locationIn`` used to occupy.
+    :rtype: pandas.DataFrame
+    """
+    names = list(frame.index.names)
+    pos = names.index("locationIn")
+    locIn = frame.index.get_level_values("locationIn").astype(str)
+    locOut = frame.index.get_level_values("locationOut").astype(str)
+    connection = locIn + "_" + locOut
+    keepNames = [n for n in names if n not in ("locationIn", "locationOut")]
+    arrays = [frame.index.get_level_values(n) for n in keepNames]
+    arrays.insert(pos, connection)
+    newNames = keepNames.copy()
+    newNames.insert(pos, "connection")
+    return frame.set_axis(pd.MultiIndex.from_arrays(arrays, names=newNames), axis=0)
 
 
 def getShadowPriceXarray(esM, constraint_str="commodityBalanceConstraint"):

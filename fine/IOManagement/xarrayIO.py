@@ -1,4 +1,5 @@
 import time
+import warnings
 from pathlib import Path
 import pandas as pd
 import xarray as xr
@@ -10,6 +11,45 @@ from fine.enums import Dimension
 from fine.IOManagement import dictIO, utilsIO
 
 logger = logging.getLogger(__name__)
+
+# How the optimum variables are named in the exported datasets (issue #751 / PR #785). The
+# writer and the reader derive their mappings from these two dicts, so the two directions
+# cannot drift apart.
+#
+# Optima whose values the time-independent summary already carries under the row name on the
+# left. The export writes the summary row only; the reader rebuilds the raw results from it.
+DUPLICATE_OPTIMUM_SUMMARY_ROWS = {
+    "capacity": "capacityVariablesOptimum",
+    "commissioning": "commissioningVariablesOptimum",
+    "decommissioning": "decommissioningVariablesOptimum",
+}
+# Optima exported under a name that no longer contains "Optimum".
+RENAMED_OPTIMUM_VARIABLES = {"operationVariablesOptimum": "operationTimeSeries"}
+
+# Writer: optima to leave out entirely, because a summary row already holds them.
+DUPLICATE_OPTIMUM_VARIABLES = frozenset(DUPLICATE_OPTIMUM_SUMMARY_ROWS.values())
+# Reader: exported names that hold optimum values only, although they lack "Optimum", so the
+# summary loop must skip them.
+OPTIMUM_ONLY_VARIABLES = frozenset(RENAMED_OPTIMUM_VARIABLES.values())
+
+
+def _warnDeprecatedOptSumOutputLevel(optSumOutputLevel):
+    """Warn that the ``optSumOutputLevel`` parameter of the result export has no effect anymore.
+
+    The category is ``FutureWarning``, not ``DeprecationWarning``: this is a behaviour change
+    that already happened, and a user who passed 1 or 2 to shrink the netCDF file now silently
+    gets the unfiltered one. Python hides DeprecationWarning outside ``__main__``, so that
+    category would not reach the people this concerns.
+    """
+    if optSumOutputLevel is not None:
+        warnings.warn(
+            "'optSumOutputLevel' is deprecated and has no effect: the result export reads the "
+            "raw results dict instead of the optimization summary and therefore cannot apply "
+            "the summary's output-level filtering. Every result row is written. The parameter "
+            "will be removed in a future release.",
+            FutureWarning,
+            stacklevel=3,
+        )
 
 
 def convertOptimizationInputToDatasets(esM):
@@ -59,22 +99,30 @@ def convertPerformanceSummaryToDatasets(esM):  # noqa D103
     return {"PerformanceSummary": summary_xr}
 
 
-def convertOptimizationOutputToDatasets(esM, optSumOutputLevel=0):
+def convertOptimizationOutputToDatasets(esM, optSumOutputLevel=None):
     """Take esM instance output and convert it into an xarray dataset.
+
+    The results are read from the raw results dict that ``esM.optimize()`` fills. When an esM
+    is read from a netCDF file or datasets, :func:`convertDatasetsToEnergySystemModel` rebuilds
+    that dict from the stored results, so a loaded esM can be exported again.
 
     :param esM: EnergySystemModel instance in which the optimized model is held
     :type esM: EnergySystemModel instance
 
-    :param optSumOutputLevel: Output level of the optimization summary (see
-        EnergySystemModel). Either an integer (0,1,2) which holds for all model
-        classes or a dictionary with model class names as keys and an integer
-        (0,1,2) for each key (e.g. {'StorageModel':1,'SourceSinkModel':1,...}
-        |br| * the default value is 2
-    :type optSumOutputLevel: int (0,1,2) or dict
+    :param optSumOutputLevel: deprecated and ignored. The export no longer re-parses the
+        optimization summary (it reads the raw results dict directly), so it cannot apply the
+        summary's output-level filtering, and writes every result row. Passing it emits a
+        FutureWarning.
+        |br| * the default value is None
+    :type optSumOutputLevel: int (0,1,2) or dict, deprecated
 
     :return: xr_ds - EnergySystemModel instance output data in xarray dataset format
     :rtype: xarray.dataset
+
+    :raises RuntimeError: if the esM holds no raw optimization results, i.e. it was neither
+        optimized nor read from a file that contains results.
     """
+    _warnDeprecatedOptSumOutputLevel(optSumOutputLevel)
     # Create the netCDF file and the xr.Dataset dict for all ips and components
     xr_dss = dict.fromkeys(esM.investmentPeriodNames)
     for ip in esM.investmentPeriodNames:
@@ -85,178 +133,37 @@ def convertOptimizationOutputToDatasets(esM, optSumOutputLevel=0):
                 for key in esM.componentModelingDict[model_dict].componentsDict.keys()
             }
     for ip in esM.investmentPeriodNames:
-        # Write output from esM.getOptimizationSummary to datasets
+        # Write the results to datasets. Both the time-independent summary rows and the
+        # design/operation optima are read directly from the raw results dict (the single source
+        # of truth) and returned per component as to_xarray-ready (values, unit) entries, so each
+        # variable is just merged into its component's dataset. The summary rows carry a unit;
+        # the optima do not (unit is None).
         for name in esM.componentModelingDict.keys():
             utils.output("\tProcessing " + name + " ...", esM.verboseLogLevel, 0)
-            oL = optSumOutputLevel
-            oL_ = oL[name] if isinstance(oL, dict) else oL
-            optSum = esM.getOptimizationSummary(name, ip=ip, outputLevel=oL_)
-            if esM.componentModelingDict[name].dimension == Dimension.ONE:
-                for component in optSum.index.get_level_values(0).unique():
-                    variables = optSum.loc[component].index.get_level_values(0)
-                    units = optSum.loc[component].index.get_level_values(1)
-                    variables_unit = dict(zip(variables, units))
-                    for variable in (
-                        optSum.loc[component].index.get_level_values(0).unique()
-                    ):
-                        df = optSum.loc[(component, variable)]
-                        df = df.iloc[-1]
-                        df.name = variable
-                        df.index = df.index.rename("location")
-                        df = pd.to_numeric(df)
-                        xr_da = df.to_xarray()
-                        # add variable [e.g. 'TAC'] and units to attributes of xarray
-                        unit = variables_unit[variable]
-                        xr_da.attrs[variable] = unit
-
-                        # merge to overall xr_ds
-                        xr_dss[ip][name][component] = xr.merge(
-                            [xr_dss[ip][name][component], xr_da],
-                            combine_attrs="drop_conflicts",
-                            join="outer",
-                        )
-            elif esM.componentModelingDict[name].dimension == Dimension.TWO:
-                for component in optSum.index.get_level_values(0).unique():
-                    variables = optSum.loc[component].index.get_level_values(0)
-                    units = optSum.loc[component].index.get_level_values(1)
-                    variables_unit = dict(zip(variables, units))
-                    for variable in (
-                        optSum.loc[component].index.get_level_values(0).unique()
-                    ):
-                        df = optSum.loc[(component, variable)]
-                        if len(df.index.get_level_values(0).unique()) > 1:
-                            idx = df.index.get_level_values(0).unique()[-1]
-                            df = df.xs(idx, level=0)
-
-                        else:
-                            df.index = df.index.droplevel(0)
-
-                        # df = df.iloc[-1]
-                        df = df.stack(future_stack=True).dropna()
-                        # df.name = (name, component, variables
-                        df.name = variable
-                        df.index = df.index.rename(["locationIn", "locationOut"])
-                        df = pd.to_numeric(df)
-                        xr_da = df.to_xarray()
-
-                        # add variable [e.g. 'TAC'] and units to attributes of xarray
-                        unit = variables_unit[variable]
-                        xr_da.attrs[variable] = unit
-                        # merge to overall xr_ds
-                        xr_dss[ip][name][component] = xr.merge(
-                            [xr_dss[ip][name][component], xr_da],
-                            combine_attrs="drop_conflicts",
-                            join="outer",
-                        )
-
-            # Write output from esM.esM.componentModelingDict[name].getOptimalValues() to datasets
-            data = esM.componentModelingDict[name].getOptimalValues(ip=ip)
-            dataTD1dim, indexTD1dim, dataTD2dim, indexTD2dim = [], [], [], []
-            dataTI, indexTI = [], []
-
-            duplicate_optimum_variables = {
-                "capacityVariablesOptimum",
-                "commissioningVariablesOptimum",
-                "decommissioningVariablesOptimum",
-            }
-            rename_optimum_variables = {
-                "operationVariablesOptimum": "operationTimeSeries",
-            }
-            for key, d in data.items():
-                if key in duplicate_optimum_variables:
-                    continue
-
-                if d["values"] is None:
-                    continue
-                if d["timeDependent"]:
-                    if d["dimension"] == Dimension.ONE:
-                        dataTD1dim.append(d["values"]), indexTD1dim.append(key)
-                    elif d["dimension"] == Dimension.TWO:
-                        dataTD2dim.append(d["values"]), indexTD2dim.append(key)
-                else:
-                    dataTI.append(d["values"]), indexTI.append(key)
-            # One dimensional time dependent data
-            if dataTD1dim:
-                names = ["Variable", "Component", "Location"]
-                dfTD1dim = pd.concat(dataTD1dim, keys=indexTD1dim, names=names)
-                for variable in dfTD1dim.index.get_level_values(0).unique():
-                    # for component in dfTD1dim.index.get_level_values(1).unique():
-                    for component in (
-                        dfTD1dim.loc[variable].index.get_level_values(0).unique()
-                    ):
-                        df = (
-                            dfTD1dim.loc[(variable, component)]
-                            .T.stack(future_stack=True)
-                            .dropna()
-                        )
-                        df.name = rename_optimum_variables.get(variable, variable)
-                        df.index = df.index.rename(["time", "location"])
-                        xr_da = df.to_xarray()
-                        xr_dss[ip][name][component] = xr.merge(
-                            [xr_dss[ip][name][component], xr_da],
-                            join="outer",
-                        )
-            # Two dimensional time dependent data
-            if dataTD2dim:
-                names = ["Variable", "Component", "locationIn", "locationOut"]
-                dfTD2dim = pd.concat(dataTD2dim, keys=indexTD2dim, names=names)
-                for variable in dfTD2dim.index.get_level_values(0).unique():
-                    # for component in dfTD2dim.index.get_level_values(1).unique():
-                    for component in (
-                        dfTD2dim.loc[variable].index.get_level_values(0).unique()
-                    ):
-                        df = (
-                            dfTD2dim.loc[(variable, component)]
-                            .stack(future_stack=True)
-                            .dropna()
-                        )
-                        df.name = rename_optimum_variables.get(variable, variable)
-                        df.index = df.index.rename(
-                            ["locationIn", "locationOut", "time"]
-                        )
-                        df.index = df.index.reorder_levels([2, 0, 1])
-                        xr_da = df.to_xarray()
-                        xr_dss[ip][name][component] = xr.merge(
-                            [xr_dss[ip][name][component], xr_da], join="outer"
-                        )
-            # Time independent data
-            if dataTI:
-                # One dimensional
-                if esM.componentModelingDict[name].dimension == Dimension.ONE:
-                    names = ["Variable type", "Component"]
-                    dfTI = pd.concat(dataTI, keys=indexTI, names=names)
-                    for variable in dfTI.index.get_level_values(0).unique():
-                        # for component in dfTI.index.get_level_values(1).unique():
-                        for component in (
-                            dfTI.loc[variable].index.get_level_values(0).unique()
-                        ):
-                            df = dfTI.loc[(variable, component)].T
-                            df.name = variable
-                            df.index = df.index.rename("location")
-                            xr_da = df.to_xarray()
-                            xr_dss[ip][name][component] = xr.merge(
-                                [xr_dss[ip][name][component], xr_da], join="outer"
-                            )
-                # Two dimensional
-                elif esM.componentModelingDict[name].dimension == Dimension.TWO:
-                    names = ["Variable type", "Component", "Location"]
-                    dfTI = pd.concat(dataTI, keys=indexTI, names=names)
-                    for variable in dfTI.index.get_level_values(0).unique():
-                        # for component in dfTI.index.get_level_values(1).unique():
-                        for component in (
-                            dfTI.loc[variable].index.get_level_values(0).unique()
-                        ):
-                            df = (
-                                dfTI.loc[(variable, component)]
-                                .T.stack(future_stack=True)
-                                .dropna()
-                            )
-                            df.name = variable
-                            df.index = df.index.rename(["locationIn", "locationOut"])
-                            xr_da = df.to_xarray()
-                            xr_dss[ip][name][component] = xr.merge(
-                                [xr_dss[ip][name][component], xr_da], join="outer"
-                            )
+            modelingClass = esM.componentModelingDict[name]
+            summaryDict = modelingClass.getResultSummaryDict(esM, ip)
+            optimaDict = modelingClass.getResultOptimalValues(
+                ip, exclude=DUPLICATE_OPTIMUM_VARIABLES
+            )
+            for component in modelingClass.componentsDict.keys():
+                variables = {
+                    **summaryDict.get(component, {}),
+                    **optimaDict.get(component, {}),
+                }
+                for variable, (values, unit) in variables.items():
+                    exportVariable = RENAMED_OPTIMUM_VARIABLES.get(variable, variable)
+                    xr_da = values.to_xarray()
+                    if exportVariable != variable:
+                        xr_da = xr_da.rename(exportVariable)
+                    if unit is not None:
+                        # add variable [e.g. 'TAC'] and unit to the variable's attributes
+                        xr_da.attrs[exportVariable] = unit
+                    # merge to overall xr_ds
+                    xr_dss[ip][name][component] = xr.merge(
+                        [xr_dss[ip][name][component], xr_da],
+                        combine_attrs="drop_conflicts",
+                        join="outer",
+                    )
 
         for name in esM.componentModelingDict.keys():
             for component in esM.componentModelingDict[name].componentsDict.keys():
@@ -439,9 +346,54 @@ def writeDatasetsToNetCDF(
                         )
 
 
+def _registerLoadedExtraSummaryRows(esM, modelingClass, optSum):
+    """Register the loaded summary rows that the modeling class does not derive itself.
+
+    ``esM.optimize()`` registers the rows of expansion modules (the ``*_ETL``/``*_EOS`` rows of
+    the piecewise linear cost function) with ``registerExtraSummaryRows``; the result export
+    only writes rows registered that way. A loaded esM has these rows in its summary only, so
+    every 1-dim summary row that :meth:`getResultSummaryDict` does not already report is
+    registered here, with the unit stored in the file.
+
+    :param esM: the loaded EnergySystemModel; its raw results must already be rebuilt.
+    :param modelingClass: the modeling class whose rows are registered.
+    :param optSum: the loaded summary, ``{ip: DataFrame}`` with a
+        ``(Component, Property, Unit)`` index.
+    """
+    if modelingClass.dimension != Dimension.ONE:
+        return
+    for ip, summary in optSum.items():
+        if summary.empty or ip not in modelingClass._rawResults:
+            continue
+        reported = modelingClass.getResultSummaryDict(esM, ip)
+        rows = []
+        for prop in summary.index.get_level_values("Property").unique():
+            sub = summary.xs(prop, level="Property")
+            components = sub.index.get_level_values("Component")
+            extra = [prop not in reported.get(comp, {}) for comp in components]
+            if not any(extra):
+                continue
+            sub = sub[extra]
+            units = dict(
+                zip(
+                    sub.index.get_level_values("Component"),
+                    sub.index.get_level_values("Unit"),
+                )
+            )
+            frame = sub.droplevel("Unit").apply(pd.to_numeric)
+            rows.append((prop, frame, lambda comp, units=units: units[comp]))
+        modelingClass.registerExtraSummaryRows(ip, rows)
+
+
 def convertDatasetsToEnergySystemModel(datasets):
     """Take dictionary of xarray datasets (with esM instance data) and convert
     it to an esM instance.
+
+    Input variables that contain only NaN are skipped. Entries of nested
+    parameters are kept, e.g. the entry of an investment period in
+    ``capacityFix``, because these dicts need an entry for every investment
+    period. Such entries become None if dimensionless and a series of NaN if
+    regional.
 
     :param datasets: The xarray datasets holding all data required to set up an esM instance.
     :type datasets: Dict[xr.Dataset]
@@ -461,7 +413,10 @@ def convertDatasetsToEnergySystemModel(datasets):
     for model, comps in datasets["Input"].items():
         for component_name, comp_xr in comps.items():
             for variable, comp_var_xr in comp_xr.data_vars.items():
-                if not pd.isnull(comp_var_xr.values).all():  # Skip if all are NAs
+                # Skip variables that contain only NaN, except entries of nested
+                # parameters (e.g. "1d_capacityFix.2028" for investment period
+                # 2028): FINE expects these dicts to contain every investment period
+                if not pd.isnull(comp_var_xr.values).all() or "." in variable:
                     component = f"{model}; {component_name}"
 
                     # STEP 4 (i). Set regional time series (region, time)
@@ -510,19 +465,20 @@ def convertDatasetsToEnergySystemModel(datasets):
         for model, comps in datasets["Results"][startyear].items():
             componentModel = esM.componentModelingDict[model]
             optSum = {}
-            operationVariablesOptimum_dict = {}
-            capacityVariablesOptimum_dict = {}
-            isBuiltVariablesOptimum_dict = {}
-            commissioningVariablesOptimum_dict = {}
-            decommissioningVariablesOptimum_dict = {}
-            chargeOperationVariablesOptimum_dict = {}
-            dischargeOperationVariablesOptimum_dict = {}
-            stateOfChargeOperationVariablesOptimum_dict = {}
-
-            # variables that only hold optimum values (no corresponding
-            # optSummary property), even though their name doesn't contain
-            # "Optimum" (renamed to avoid duplicate data in the datasets)
-            optimum_only_variables = {"operationTimeSeries"}
+            # Reconstruct the raw results dict (single source of truth for the summary and
+            # the export), driven generically by the modeling class' own
+            # _exportOptimumVarMap() instead of a hardcoded variable list, so a class adding
+            # its own variables there (e.g. LOPF's phaseAngle) is restored automatically.
+            exportMap = componentModel._exportOptimumVarMap()
+            timeDependentRawKeys = {
+                rawKey: (optName, dimension)
+                for rawKey, optName, timeDependent, dimension in exportMap
+                if timeDependent
+            }
+            # Design rows also have a 1-dim companion in _rawResults1dim.
+            designProps = {*DUPLICATE_OPTIMUM_SUMMARY_ROWS, "isBuilt"}
+            rawResultsDict = {}
+            rawResults1dimDict = {}
 
             for ip in datasets["Results"].keys():
                 # read opt Summary
@@ -530,7 +486,7 @@ def convertDatasetsToEnergySystemModel(datasets):
                 for component in datasets["Results"][ip][model]:
                     optSum_df_comp = pd.DataFrame([])
                     for variable in datasets["Results"][ip][model][component]:
-                        if "Optimum" in variable or variable in optimum_only_variables:
+                        if "Optimum" in variable or variable in OPTIMUM_ONLY_VARIABLES:
                             continue
                         if "locationOut" in list(
                             datasets["Results"][ip][model][component].coords
@@ -603,365 +559,75 @@ def convertDatasetsToEnergySystemModel(datasets):
 
                 componentModel._optSummary = optSum
 
-                # read optimal Values (3 types exist)
-                operationVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                capacityVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                isBuiltVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                commissioningVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                decommissioningVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                chargeOperationVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                dischargeOperationVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
-                stateOfChargeOperationVariablesOptimum_dict[int(ip)] = pd.DataFrame([])
+                # Reconstruct _rawResults / _rawResults1dim for this investment period.
+                # Design rows and derived economics rows are always present in the summary
+                # (not skipped as "duplicate"); time-dependent variables (operation,
+                # charge/discharge, phaseAngle, part-load discretization, ...) are read
+                # from their own dedicated netCDF variable instead.
+                ipInt = int(ip)
+                rawResultsDict[ipInt] = {}
+                rawResults1dimDict[ipInt] = {}
+                isTwoDim = componentModel.dimension == Dimension.TWO
+                for prop in optSum_df.index.get_level_values("Property").unique():
+                    sub = optSum_df.xs(prop, level="Property")
+                    if "Unit" in sub.index.names:
+                        sub = sub.droplevel("Unit")
+                    sub = sub.dropna(axis=0, how="all").dropna(axis=1, how="all")
+                    if sub.empty:
+                        continue
+                    melted = utilsIO.meltConnectionColumns(sub) if isTwoDim else sub
+                    # The summary names the level "Component", optimize() names it
+                    # "component"; the public *VariablesOptimum frames must not differ
+                    # between an optimized and a loaded model.
+                    sub = sub.rename_axis(index={"Component": "component"})
+                    melted = melted.rename_axis(index={"Component": "component"})
+                    if prop in designProps:
+                        rawResultsDict[ipInt][prop] = sub
+                        rawResults1dimDict[ipInt][prop] = melted
+                    elif prop not in timeDependentRawKeys:
+                        rawResultsDict[ipInt][prop] = melted
 
-                for component in datasets["Results"][ip][model]:
-                    _operationVariablesOptimum_df = pd.DataFrame([])
-                    _capacityVariablesOptimum_df = pd.DataFrame([])
-                    _isBuiltVariablesOptimum_df = pd.DataFrame([])
-                    _commissioningVariablesOptimum_df = pd.DataFrame([])
-                    _decommissioningVariablesOptimum_df = pd.DataFrame([])
-                    _chargeOperationVariablesOptimum_df = pd.DataFrame([])
-                    _dischargeOperationVariablesOptimum_df = pd.DataFrame([])
-                    _stateOfChargeOperationVariablesOptimum_df = pd.DataFrame([])
-
-                    summary_optimum_mapping = {
-                        "capacity": "capacityVariablesOptimum",
-                        "commissioning": "commissioningVariablesOptimum",
-                        "decommissioning": "decommissioningVariablesOptimum",
-                        "operationTimeSeries": "operationVariablesOptimum",
-                    }
-
-                    for variable in datasets["Results"][ip][model][component]:
-                        if (
-                            "Optimum" not in variable
-                            and variable not in summary_optimum_mapping
-                        ):
+                for rawKey, (optName, dimension) in timeDependentRawKeys.items():
+                    datasetVarName = RENAMED_OPTIMUM_VARIABLES.get(optName, optName)
+                    subs = {}
+                    for component, comp_ds in datasets["Results"][ip][model].items():
+                        if datasetVarName not in comp_ds.data_vars:
                             continue
-
-                        opt_variable = summary_optimum_mapping.get(variable, variable)
-                        xr_opt = datasets["Results"][ip][model][component][variable]
-
-                        if opt_variable == "operationVariablesOptimum":
-                            if "locationOut" in list(xr_opt.coords):
-                                df = (
-                                    xr_opt.to_dataframe()
-                                    .unstack(level=0)
-                                    .droplevel(0, axis=1)
-                                )
-                                _operationVariablesOptimum_df = pd.DataFrame([])
-                                for item in df.index.get_level_values(0).unique():
-                                    _df = df.loc[item]
-                                    _df = _df.drop(item)
-                                    idx = pd.MultiIndex.from_product(
-                                        [[component], [item], list(_df.index)]
-                                    )
-                                    _df = _df.set_index(idx)
-                                    if isinstance(_df, pd.Series):
-                                        _df = _df.to_frame().T
-                                    _operationVariablesOptimum_df = pd.concat(
-                                        [_operationVariablesOptimum_df, _df],
-                                        axis=0,
-                                    ).rename_axis(len(idx.names) * [None], axis=0)
-
-                            else:
-                                _operationVariablesOptimum_df = (
-                                    xr_opt.to_dataframe()
-                                    .unstack(level=0)
-                                    .droplevel(0, axis=1)
-                                )
-                                _operationVariablesOptimum_df = (
-                                    _operationVariablesOptimum_df.dropna(axis=0)
-                                )
-                                idx = pd.MultiIndex.from_product(
-                                    [[component], _operationVariablesOptimum_df.index]
-                                )
-                                _operationVariablesOptimum_df = (
-                                    _operationVariablesOptimum_df.set_index(idx)
-                                ).rename_axis(len(idx.names) * [None], axis=0)
-
-                        if opt_variable == "capacityVariablesOptimum":
-                            if "locationOut" in list(xr_opt.coords):
-                                df = (
-                                    xr_opt.to_dataframe()
-                                    .unstack(level=0)
-                                    .droplevel(0, axis=1)
-                                )
-                                idx = pd.MultiIndex.from_product(
-                                    [[component], list(df.index)]
-                                )
-                                _df = df.set_index(idx)
-                                _capacityVariablesOptimum_df = _df.rename_axis(
-                                    None, axis=1
-                                )
-                            else:
-                                _capacityVariablesOptimum_df = xr_opt.to_dataframe().T
-                                _capacityVariablesOptimum_df = (
-                                    _capacityVariablesOptimum_df.set_axis([component])
-                                ).rename_axis(None, axis=1)
-
-                        if opt_variable == "isBuiltVariablesOptimum":
-                            _isBuiltVariablesOptimum_df = (
-                                xr_opt.to_dataframe()
-                                .unstack(level=0)
-                                .droplevel(0, axis=1)
-                            )
-                            idx = pd.MultiIndex.from_product(
-                                [[component], _isBuiltVariablesOptimum_df.index]
-                            )
-                            _isBuiltVariablesOptimum_df = (
-                                _isBuiltVariablesOptimum_df.set_index(idx)
-                            ).rename_axis(None, axis=1)
-                        if opt_variable == "commissioningVariablesOptimum":
-                            if "locationOut" in list(xr_opt.coords):
-                                df = (
-                                    xr_opt.to_dataframe()
-                                    .unstack(level=0)
-                                    .droplevel(0, axis=1)
-                                )
-                                idx = pd.MultiIndex.from_product(
-                                    [[component], list(df.index)]
-                                )
-                                _df = df.set_index(idx)
-                                _commissioningVariablesOptimum_df = _df.rename_axis(
-                                    None, axis=1
-                                )
-                            else:
-                                _commissioningVariablesOptimum_df = (
-                                    xr_opt.to_dataframe().T
-                                )
-                                _commissioningVariablesOptimum_df = (
-                                    _commissioningVariablesOptimum_df.set_axis(
-                                        [component]
-                                    )
-                                ).rename_axis(None, axis=1)
-                        if opt_variable == "decommissioningVariablesOptimum":
-                            if "locationOut" in list(xr_opt.coords):
-                                df = (
-                                    xr_opt.to_dataframe()
-                                    .unstack(level=0)
-                                    .droplevel(0, axis=1)
-                                )
-                                idx = pd.MultiIndex.from_product(
-                                    [[component], list(df.index)]
-                                )
-                                _df = df.set_index(idx)
-                                _decommissioningVariablesOptimum_df = _df.rename_axis(
-                                    None, axis=1
-                                )
-                            else:
-                                _decommissioningVariablesOptimum_df = (
-                                    xr_opt.to_dataframe().T
-                                )
-                                _decommissioningVariablesOptimum_df = (
-                                    _decommissioningVariablesOptimum_df.set_axis(
-                                        [component]
-                                    )
-                                ).rename_axis(None, axis=1)
-
-                        if opt_variable == "chargeOperationVariablesOptimum":
-                            _chargeOperationVariablesOptimum_df = (
-                                xr_opt.to_dataframe()
-                                .unstack(level=0)
-                                .droplevel(0, axis=1)
-                            )
-                            idx = pd.MultiIndex.from_product(
-                                [[component], _chargeOperationVariablesOptimum_df.index]
-                            )
-                            _chargeOperationVariablesOptimum_df = (
-                                (_chargeOperationVariablesOptimum_df.set_index(idx))
-                                .rename_axis(len(idx.names) * [None], axis=0)
-                                .rename_axis(None, axis=1)
-                            )
-
-                        if opt_variable == "dischargeOperationVariablesOptimum":
-                            _dischargeOperationVariablesOptimum_df = (
-                                xr_opt.to_dataframe()
-                                .unstack(level=0)
-                                .droplevel(0, axis=1)
-                            )
-                            idx = pd.MultiIndex.from_product(
-                                [
-                                    [component],
-                                    _dischargeOperationVariablesOptimum_df.index,
-                                ]
-                            )
-                            _dischargeOperationVariablesOptimum_df = (
-                                (_dischargeOperationVariablesOptimum_df.set_index(idx))
-                                .rename_axis(len(idx.names) * [None], axis=0)
-                                .rename_axis(None, axis=1)
-                            )
-
-                        if opt_variable == "stateOfChargeOperationVariablesOptimum":
-                            _stateOfChargeOperationVariablesOptimum_df = (
-                                xr_opt.to_dataframe()
-                                .unstack(level=0)
-                                .droplevel(0, axis=1)
-                            )
-                            idx = pd.MultiIndex.from_product(
-                                [
-                                    [component],
-                                    _stateOfChargeOperationVariablesOptimum_df.index,
-                                ]
-                            )
-                            _stateOfChargeOperationVariablesOptimum_df = (
-                                (
-                                    _stateOfChargeOperationVariablesOptimum_df.set_index(
-                                        idx
-                                    )
-                                )
-                                .rename_axis(len(idx.names) * [None], axis=0)
-                                .rename_axis(None, axis=1)
-                            )
-                    if isinstance(_operationVariablesOptimum_df, pd.Series):
-                        _operationVariablesOptimum_df = (
-                            _operationVariablesOptimum_df.to_frame().T
+                        series = comp_ds[datasetVarName].to_dataframe()[datasetVarName]
+                        # The dataset spans every location (pair) of the component class;
+                        # an all-NaN row is a location (pair) the component does not
+                        # exist at. The raw frame has no row there, and keeping one would
+                        # turn the summed operation rows into 0 instead of NaN.
+                        subs[component] = series.unstack("time").dropna(how="all")
+                    if not subs:
+                        continue
+                    frame = pd.concat(subs, names=["component"])
+                    rawResultsDict[ipInt][rawKey] = frame
+                    if dimension == Dimension.TWO:
+                        rawResults1dimDict[ipInt][rawKey] = (
+                            utilsIO.mergeConnectionIndexLevels(frame)
                         )
-                    operationVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            operationVariablesOptimum_dict[int(ip)],
-                            _operationVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_capacityVariablesOptimum_df, pd.Series):
-                        _capacityVariablesOptimum_df = (
-                            _capacityVariablesOptimum_df.to_frame().T
-                        )
-                    capacityVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            capacityVariablesOptimum_dict[int(ip)],
-                            _capacityVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_isBuiltVariablesOptimum_df, pd.Series):
-                        _isBuiltVariablesOptimum_df = (
-                            _isBuiltVariablesOptimum_df.to_frame().T
-                        )
-                    isBuiltVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            isBuiltVariablesOptimum_dict[int(ip)],
-                            _isBuiltVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_commissioningVariablesOptimum_df, pd.Series):
-                        _commissioningVariablesOptimum_df = (
-                            _commissioningVariablesOptimum_df.to_frame().T
-                        )
-                    commissioningVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            commissioningVariablesOptimum_dict[int(ip)],
-                            _commissioningVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_decommissioningVariablesOptimum_df, pd.Series):
-                        _decommissioningVariablesOptimum_df = (
-                            _decommissioningVariablesOptimum_df.to_frame().T
-                        )
-                    decommissioningVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            decommissioningVariablesOptimum_dict[int(ip)],
-                            _decommissioningVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_chargeOperationVariablesOptimum_df, pd.Series):
-                        _chargeOperationVariablesOptimum_df = (
-                            _chargeOperationVariablesOptimum_df.to_frame().T
-                        )
-                    chargeOperationVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            chargeOperationVariablesOptimum_dict[int(ip)],
-                            _chargeOperationVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(_dischargeOperationVariablesOptimum_df, pd.Series):
-                        _dischargeOperationVariablesOptimum_df = (
-                            _dischargeOperationVariablesOptimum_df.to_frame().T
-                        )
-                    dischargeOperationVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            dischargeOperationVariablesOptimum_dict[int(ip)],
-                            _dischargeOperationVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
-                    if isinstance(
-                        _stateOfChargeOperationVariablesOptimum_df, pd.Series
-                    ):
-                        _stateOfChargeOperationVariablesOptimum_df = (
-                            _stateOfChargeOperationVariablesOptimum_df.to_frame().T
-                        )
-                    stateOfChargeOperationVariablesOptimum_dict[int(ip)] = pd.concat(
-                        [
-                            stateOfChargeOperationVariablesOptimum_dict[int(ip)],
-                            _stateOfChargeOperationVariablesOptimum_df,
-                        ],
-                        axis=0,
-                    )
 
-                # check if empty, if yes convert to None
-                if operationVariablesOptimum_dict[int(ip)].empty:
-                    operationVariablesOptimum_dict[int(ip)] = None
-                if capacityVariablesOptimum_dict[int(ip)].empty:
-                    capacityVariablesOptimum_dict[int(ip)] = None
-                if isBuiltVariablesOptimum_dict[int(ip)].empty:
-                    isBuiltVariablesOptimum_dict[int(ip)] = None
-                if commissioningVariablesOptimum_dict[int(ip)].empty:
-                    commissioningVariablesOptimum_dict[int(ip)] = None
-                if decommissioningVariablesOptimum_dict[int(ip)].empty:
-                    decommissioningVariablesOptimum_dict[int(ip)] = None
-                if chargeOperationVariablesOptimum_dict[int(ip)].empty:
-                    chargeOperationVariablesOptimum_dict[int(ip)] = None
-                if dischargeOperationVariablesOptimum_dict[int(ip)].empty:
-                    dischargeOperationVariablesOptimum_dict[int(ip)] = None
-                if stateOfChargeOperationVariablesOptimum_dict[int(ip)].empty:
-                    stateOfChargeOperationVariablesOptimum_dict[int(ip)] = None
+                # optimize() stores None for an optimum variable without values (e.g.
+                # isBuilt without binary variables); the export skips those, so restore
+                # them as None. A variable that optimize() leaves out when the Pyomo model
+                # does not declare it (e.g. maintenance without maintenance windows) stays
+                # out, as in the optimized model.
+                for rawKey, _, _, _ in exportMap:
+                    if rawKey not in componentModel._conditionalOptimumRawKeys:
+                        rawResultsDict[ipInt].setdefault(rawKey, None)
 
-            componentModel._operationVariablesOptimum = operationVariablesOptimum_dict
-            componentModel._capacityVariablesOptimum = capacityVariablesOptimum_dict
-            componentModel._isBuiltVariablesOptimum = isBuiltVariablesOptimum_dict
-            componentModel._commissioningVariablesOptimum = (
-                commissioningVariablesOptimum_dict
-            )
-            componentModel._decommissioningVariablesOptimum = (
-                decommissioningVariablesOptimum_dict
-            )
-            componentModel._chargeOperationVariablesOptimum = (
-                chargeOperationVariablesOptimum_dict
-            )
-            componentModel._dischargeOperationVariablesOptimum = (
-                dischargeOperationVariablesOptimum_dict
-            )
-            componentModel._stateOfChargeOperationVariablesOptimum = (
-                stateOfChargeOperationVariablesOptimum_dict
-            )
+            componentModel._rawResults = rawResultsDict
+            componentModel._rawResults1dim = rawResults1dimDict
+            _registerLoadedExtraSummaryRows(esM, componentModel, optSum)
 
-            # if only one investment period -> keep optimal values unchanged for end user
-            def setFinalOptimalValues(esM, name):
-                if len(esM.investmentPeriodNames) == 1:
-                    data = getattr(componentModel, "_" + name)
-                    setattr(componentModel, name, data[int(startyear)])
-                else:
-                    data = getattr(componentModel, "_" + name)
-                    setattr(componentModel, name, data)
-                return esM
-
-            optimalParameters = [
-                "optSummary",
-                "operationVariablesOptimum",
-                "capacityVariablesOptimum",
-                "commissioningVariablesOptimum",
-                "decommissioningVariablesOptimum",
-                "isBuiltVariablesOptimum",
-                "chargeOperationVariablesOptimum",
-                "dischargeOperationVariablesOptimum",
-                "stateOfChargeOperationVariablesOptimum",
-            ]
-            for name in optimalParameters:
-                esM = setFinalOptimalValues(esM, name)
+            # The *VariablesOptimum names are properties that read the rebuilt raw results;
+            # only the summary is published here. With one investment period the frame
+            # itself is published, as optimize() does.
+            if len(esM.investmentPeriodNames) == 1:
+                componentModel.optSummary = optSum[int(startyear)]
+            else:
+                componentModel.optSummary = optSum
 
     return esM
 
@@ -970,12 +636,16 @@ def writeEnergySystemModelToNetCDF(
     esM,
     outputFilePath="my_esm.nc",
     overwriteExisting=False,
-    optSumOutputLevel=0,
+    optSumOutputLevel=None,
     groupPrefix=None,
     includeShadowPrices=False,
     shadowPriceConstraintStr="commodityBalanceConstraint",
 ):
     """Write energySystemModel (input and if exists, output) to netCDF file.
+
+    Results are written only if ``esM.objectiveValue`` is set, i.e. the esM was optimized in
+    this session. An esM read from a netCDF file keeps ``objectiveValue = None``, so only its
+    input is written; use :func:`convertOptimizationOutputToDatasets` to export its results.
 
     :param esM: EnergySystemModel instance in which the model is held
     :type esM: EnergySystemModel instance
@@ -988,12 +658,10 @@ def writeEnergySystemModelToNetCDF(
         |br| * the default value is False
     :type outputFileName: boolean
 
-    :param optSumOutputLevel: Output level of the optimization summary (see
-        EnergySystemModel). Either an integer (0,1,2) which holds for all model
-        classes or a dictionary with model class names as keys and an integer
-        (0,1,2) for each key (e.g. {'StorageModel':1,'SourceSinkModel':1,...}
-        |br| * the default value is 2
-    :type optSumOutputLevel: int (0,1,2) or dict
+    :param optSumOutputLevel: deprecated and ignored, see
+        :func:`convertOptimizationOutputToDatasets`.
+        |br| * the default value is None
+    :type optSumOutputLevel: int (0,1,2) or dict, deprecated
 
     :param groupPrefix: if specified, multiple xarray datasets (with esM
         instance data) are saved to the same netcdf file. The dictionary
@@ -1013,6 +681,8 @@ def writeEnergySystemModelToNetCDF(
         for each component.
     :rtype: Dict[str, Dict[str, xr.Dataset]]
     """
+    _warnDeprecatedOptSumOutputLevel(optSumOutputLevel)
+
     if overwriteExisting:
         if Path(outputFilePath).is_file():
             Path(outputFilePath).unlink()
@@ -1023,7 +693,7 @@ def writeEnergySystemModelToNetCDF(
     xr_dss_input = convertOptimizationInputToDatasets(esM)
     writeDatasetsToNetCDF(xr_dss_input, outputFilePath, groupPrefix=groupPrefix)
     if esM.objectiveValue is not None:  # model was optimized
-        xr_dss_output = convertOptimizationOutputToDatasets(esM, optSumOutputLevel)
+        xr_dss_output = convertOptimizationOutputToDatasets(esM)
         if "performanceSummary" in vars(esM):
             xr_dss_performance = convertPerformanceSummaryToDatasets(esM)
             xr_dss_output["PerformanceSummary"] = xr_dss_performance[
@@ -1046,6 +716,10 @@ def writeEnergySystemModelToDatasets(
     shadowPriceConstraintStr="commodityBalanceConstraint",
 ):
     """Convert esM instance (input and output) into a xarray dataset.
+
+    Results are written only if ``esM.objectiveValue`` is set, i.e. the esM was optimized in
+    this session. An esM read from a netCDF file keeps ``objectiveValue = None``, so only its
+    input is written; use :func:`convertOptimizationOutputToDatasets` to export its results.
 
     :param esM: EnergySystemModel instance in which the optimized model is held
     :type esM: EnergySystemModel instance

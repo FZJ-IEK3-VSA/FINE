@@ -721,7 +721,8 @@ def test_input_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
 def test_output_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
     """Optimize an esM, write it to  netCDF, then load the esM from this file.
     Compare if both esMs are identical. Inputs are compared with exportToDict,
-    outputs are compared with optimizationSummary.
+    outputs are compared with optimizationSummary and with the result export, which
+    reads the raw results dict that the reader rebuilds.
     """
     test_esM = str(tmp_path / "test_esM.nc")
 
@@ -734,6 +735,75 @@ def test_output_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
 
     compare_esm_inputs(esm_original, esm_from_netcdf)
     compare_esm_outputs(esm_original, esm_from_netcdf)
+    assert_nested_xarray_dict_matches(
+        xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
+        xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
+    )
+
+
+def test_raw_results_survive_netcdf_round_trip_multi_node(
+    multi_node_test_esM_optimized, tmp_path
+):
+    """The reader must rebuild the raw results of a model with 1-dim and 2-dim classes.
+
+    The multi-node model has transmission, LOPF and storage components, which the minimal
+    model lacks. The export of the loaded model must equal the original export, and the
+    rebuilt optimum frames must equal the ones optimize() built, including the index names.
+    """
+    test_esM = str(tmp_path / "test_esM.nc")
+    esm_original = multi_node_test_esM_optimized
+    xrIO.writeEnergySystemModelToNetCDF(
+        esm_original, outputFilePath=test_esM, overwriteExisting=True
+    )
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
+
+    assert_nested_xarray_dict_matches(
+        xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
+        xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
+    )
+
+    for name, original in esm_original.componentModelingDict.items():
+        loaded = esm_from_netcdf.componentModelingDict[name]
+        for ip, results in original._rawResults.items():
+            for rawKey, optName, _, _ in original._exportOptimumVarMap():
+                expected = results.get(rawKey)
+                if expected is None:
+                    continue
+                actual = loaded._rawResults[ip][rawKey]
+                assert list(actual.index.names) == list(expected.index.names), (
+                    f"{name}/{optName}: index names"
+                )
+                pd.testing.assert_frame_equal(
+                    actual,
+                    expected,
+                    check_like=True,
+                    check_dtype=False,
+                    obj=f"{name}/{optName}",
+                )
+
+
+def test_optSumOutputLevel_is_deprecated(minimal_test_esM):
+    """The export cannot apply the summary's output-level filtering anymore, but the parameter
+    is still accepted (as a no-op) so existing calls do not break.
+    """
+    esM = minimal_test_esM
+    esM.optimize()
+
+    with pytest.warns(FutureWarning, match="optSumOutputLevel"):
+        withParam = xrIO.convertOptimizationOutputToDatasets(esM, optSumOutputLevel=2)
+
+    without = xrIO.convertOptimizationOutputToDatasets(esM)
+
+    assert withParam["Results"].keys() == without["Results"].keys()
+    for ip, models in without["Results"].items():
+        assert withParam["Results"][ip].keys() == models.keys()
+        for model, components in models.items():
+            assert withParam["Results"][ip][model].keys() == components.keys()
+            for component, dataset in components.items():
+                # identical() also compares the unit attributes, not only the values
+                assert withParam["Results"][ip][model][component].identical(dataset), (
+                    f"optSumOutputLevel changed the export of {model}/{component}"
+                )
 
 
 def test_output_esm_to_netcdf_and_back_perfectForesight(
@@ -782,6 +852,108 @@ def test_capacityFix_subset(multi_node_test_esM_init, tmp_path):
 
     xrIO.writeEnergySystemModelToNetCDF(esM, outputFilePath=test_esM)
     _ = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
+
+
+_IP_YEARS = [2023, 2028, 2033]
+
+
+def _set_in_first_period_only(value, index):
+    """Series per investment period that is NaN in every period but the first."""
+    return {
+        year: Series(value if year == _IP_YEARS[0] else np.nan, index=index)
+        for year in _IP_YEARS
+    }
+
+
+@pytest.mark.parametrize("route", ["datasets", "netcdf"])
+@pytest.mark.parametrize(
+    "componentClass, locations, parameters",
+    [
+        # the example from issue #838; with a single region, the series are
+        # written as scalars
+        pytest.param(
+            fn.Source,
+            ["R1"],
+            {"capacityFix": _set_in_first_period_only(0.0, ["R1"])},
+            id="single-region-series-nan",
+        ),
+        pytest.param(
+            fn.Source,
+            ["R1", "R2"],
+            {"capacityMax": _set_in_first_period_only(5.0, ["R1", "R2"])},
+            id="series-nan",
+        ),
+        pytest.param(
+            fn.Source,
+            ["R1", "R2"],
+            {
+                "capacityMax": {2023: 5.0, 2028: None, 2033: None},
+                "operationRateMax": {
+                    2023: DataFrame(0.5, index=range(4), columns=["R1", "R2"]),
+                    2028: None,
+                    2033: None,
+                },
+            },
+            id="scalar-and-time-series-none",
+        ),
+        pytest.param(
+            fn.Transmission,
+            ["R1", "R2"],
+            {"capacityFix": _set_in_first_period_only(1.0, ["R1_R2", "R2_R1"])},
+            id="transmission-series-nan",
+        ),
+    ],
+)
+def test_ip_parameters_with_empty_periods_to_dataset_and_back(
+    componentClass, locations, parameters, route, tmp_path
+):
+    """Investment-period-dependent parameters that are not set (None or NaN) for
+    some investment periods keep an entry for every investment period when the
+    esM is converted to datasets (or NetCDF) and back (issue #838).
+    """
+    esM = fn.EnergySystemModel(
+        locations=set(locations),
+        commodities={"electricity"},
+        numberOfTimeSteps=4,
+        commodityUnitsDict={"electricity": "GW"},
+        hoursPerTimeStep=1,
+        costUnit="1e9 Euro",
+        lengthUnit="km",
+        verboseLogLevel=2,
+        startYear=_IP_YEARS[0],
+        numberOfInvestmentPeriods=len(_IP_YEARS),
+        investmentPeriodInterval=_IP_YEARS[1] - _IP_YEARS[0],
+    )
+    esM.add(
+        componentClass(
+            esM=esM,
+            name="Component",
+            commodity="electricity",
+            hasCapacityVariable=True,
+            **parameters,
+        )
+    )
+
+    if route == "datasets":
+        esM_new = xrIO.convertDatasetsToEnergySystemModel(
+            xrIO.writeEnergySystemModelToDatasets(esM)
+        )
+    else:
+        filePath = str(tmp_path / "esM.nc")
+        xrIO.writeEnergySystemModelToNetCDF(esM, outputFilePath=filePath)
+        esM_new = xrIO.readNetCDFtoEnergySystemModel(filePath=filePath)
+
+    # compare_esm_inputs() only compares the keys both dicts have, so check
+    # that no investment period is missing first
+    className = componentClass.__name__
+    _, compDict = exportToDict(esM)
+    _, compDict_new = exportToDict(esM_new)
+    for parameter in parameters:
+        assert (
+            compDict_new[className]["Component"][parameter].keys()
+            == compDict[className]["Component"][parameter].keys()
+        )
+    compare_esm_inputs(esM, esM_new)
 
 
 def test_transmission_dims(minimal_test_esM):

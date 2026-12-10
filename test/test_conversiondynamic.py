@@ -270,6 +270,25 @@ def test_scheduled_maintenance_is_exported_to_xarray_and_netcdf(tmp_path):
     )
 
 
+def test_loaded_model_without_maintenance_has_no_maintenance_result(tmp_path):
+    """A model read back from netCDF reports the same optimum variables as the optimized one.
+
+    Without maintenance windows optimize() stores no maintenance result, so the loaded
+    model must not report one either (not even as None).
+    """
+    esM = _create_system(numberOfTimeSteps=NUMBER_OF_HOURS, hoursPerTimeStep=1)
+    esM.optimize()
+    output_file = tmp_path / "no_maintenance.nc"
+    xrIO.writeEnergySystemModelToNetCDF(esM, outputFilePath=output_file)
+    loaded = xrIO.readNetCDFtoEnergySystemModel(filePath=output_file)
+
+    original = esM.componentModelingDict["ConversionDynamicModel"]
+    restored = loaded.componentModelingDict["ConversionDynamicModel"]
+    assert not hasattr(original, "maintenanceActiveVariablesOptimum")
+    assert not hasattr(restored, "maintenanceActiveVariablesOptimum")
+    assert set(restored.getOptimalValues(ip=0)) == set(original.getOptimalValues(ip=0))
+
+
 def test_no_scheduled_maintenance_without_installed_capacity():
     """Do not schedule maintenance when optimized capacity is zero."""
     esM = _create_system(numberOfTimeSteps=NUMBER_OF_HOURS, hoursPerTimeStep=1)
