@@ -100,7 +100,6 @@ class EnergySystemModel:
         componentLimitEligibility=None,
         componentLimitEligibility2dim=None,
         componentLimit=None,
-        componentLimitGrouping=None,
         pathwayBalanceLimit=None,
         annuityPerpetuity=False,
         pooledCommodities=None,
@@ -287,7 +286,7 @@ class EnergySystemModel:
 
         :param componentLimit: bounds a quantity summed over a group of components and a group of locations
             or transmission connections. It is a pd.DataFrame indexed by componentLimitID with one constraint
-            per row. A component joins a limit by naming the ID in its own componentLimitID argument; a
+            per ID. A component joins a limit by naming the ID in its own componentLimitID argument; a
             component may name several IDs. The locations or connections summed over are the ones marked
             eligible for the ID in componentLimitEligibility or componentLimitEligibility2dim.
 
@@ -299,8 +298,8 @@ class EnergySystemModel:
             * "value": the bound, as a finite number in the unit of the limited quantity; for "shareMax" and
               "shareMin" a fraction between 0 and 1
             * "bound": "lower", "upper" or "fixed" for an absolute bound; "shareMax" or "shareMin" to bound
-              each group of locations (see componentLimitGrouping) by the fraction "value" of the total over
-              all eligible locations. Share bounds are not allowed for type "balance" nor over connections.
+              the sum over the eligible locations by the fraction "value" of the same sum over all locations.
+              Share bounds are not allowed for type "balance" nor over connections.
             * "type": the limited quantity
 
               - "capacity": the installed capacity
@@ -354,16 +353,6 @@ class EnergySystemModel:
 
             |br| * the default value is None
         :type componentLimitEligibility2dim: None or pd.DataFrame
-
-        :param componentLimitGrouping: maps every location to a group label (e.g. a country code) per
-            componentLimitID. It is a pd.DataFrame whose index holds the locations of the model and whose columns
-            are componentLimitIDs. The share bounds "shareMax" and "shareMin" build one constraint per group, so
-            a grouping by country turns a share per location into a share per country. A location without a
-            label, and an ID without a column, is its own group. The grouping does not change the "lower",
-            "upper" or "fixed" bounds.
-
-            |br| * the default value is None
-        :type componentLimitGrouping: None or pd.DataFrame
 
         :param pathwayBalanceLimit: the pathway balance limit defines commodity balance (lower or upper bound) for the pathway.
             The structure is similar to the balanceLimit, however does without the temporal dependency per investment period.
@@ -560,19 +549,16 @@ class EnergySystemModel:
         self.componentLimit = componentLimit
         self.componentLimitEligibility = componentLimitEligibility
         self.componentLimitEligibility2dim = componentLimitEligibility2dim
-        self.componentLimitGrouping = componentLimitGrouping
 
         (
             self.processedComponentLimit,
             self.processedComponentLimitEligibility,
             self.processedComponentLimitEligibility2dim,
-            self.processedComponentLimitGrouping,
         ) = utils.checkAndSetComponentLimit(
             self,
             componentLimit,
             componentLimitEligibility,
             componentLimitEligibility2dim,
-            componentLimitGrouping,
             locations,
         )
 
@@ -1370,7 +1356,7 @@ class EnergySystemModel:
         )
 
     def declareComponentLimitConstraints(self, pyM):
-        r"""Declare one constraint per row of componentLimit.
+        r"""Declare one constraint per componentLimitID.
 
         A row bounds a quantity, selected by its ``type``, summed over the
         components that carry its componentLimitID and over the locations or
@@ -1380,13 +1366,14 @@ class EnergySystemModel:
 
             \sum_{c \in C^{ID}} E^{type}_{c,ID} \; \{\geq, \leq, =\} \; value
 
-        The quantity of each component class comes from its
-        ``getComponentLimitContribution``. The full specification is in the
+        A share bound compares this sum with ``value`` times the same sum over
+        all locations instead. The quantity of each component class comes from
+        its ``getComponentLimitContribution``. The full specification is in the
         mathematical description of the inter-component constraints.
 
-        The constraints are indexed by (componentLimitID, row number). A row
-        without a contributing variable builds no constraint if 0 satisfies
-        its bound, and raises an error otherwise.
+        The constraints are indexed by componentLimitID. A row without a
+        contributing variable builds no constraint if 0 satisfies its bound,
+        and raises an error otherwise.
 
         :param pyM: pyomo ConcreteModel which stores the mathematical formulation of the model
         :type pyM: pyomo ConcreteModel
@@ -1398,11 +1385,8 @@ class EnergySystemModel:
             self.processedComponentLimit.index.unique()
         )
 
-        limitExpressions = {}
-        shareExpressions = {}
-        for rowNumber, (componentLimitID, row) in enumerate(
-            self.processedComponentLimit.iterrows()
-        ):
+        relations = {}
+        for componentLimitID, row in self.processedComponentLimit.iterrows():
             componentNames = componentsOfComponentLimit[componentLimitID]
             if not componentNames:
                 warnings.warn(
@@ -1410,17 +1394,30 @@ class EnergySystemModel:
                     "component, so its row builds no constraint."
                 )
                 continue
-            if row["bound"] in utils.SHARE_BOUNDS:
-                shareExpressions.update(
-                    self._componentShareExpressions(
-                        pyM, componentLimitID, rowNumber, row, componentNames
-                    )
-                )
-                continue
             expression = self._componentLimitExpression(
                 pyM, componentLimitID, row, componentNames
             )
             value, bound = row["value"], row["bound"]
+            if bound in utils.SHARE_BOUNDS:
+                total = self._componentLimitExpression(
+                    pyM,
+                    componentLimitID,
+                    row,
+                    componentNames,
+                    locations=sorted(self.locations),
+                )
+                # without any variable every share holds; under shareMax an
+                # eligible sum without variable is 0, which never exceeds a share
+                if isinstance(total, (int, float)) or (
+                    isinstance(expression, (int, float))
+                    and (bound == "shareMax" or value == 0)
+                ):
+                    continue
+                if bound == "shareMax":
+                    relations[componentLimitID] = expression <= value * total
+                else:
+                    relations[componentLimitID] = expression >= value * total
+                continue
             if isinstance(expression, (int, float)):
                 # no variable contributes, so the left-hand side is 0
                 zeroSatisfies = {
@@ -1430,74 +1427,24 @@ class EnergySystemModel:
                 }[bound]
                 if not zeroSatisfies:
                     raise ValueError(
-                        f"The componentLimit row {rowNumber} ('{componentLimitID}', "
-                        f"{bound} bound {value}) cannot be satisfied: no variable of "
-                        f"its components {componentNames} contributes to it."
+                        f"The componentLimit '{componentLimitID}' ({bound} bound "
+                        f"{value}) cannot be satisfied: no variable of its "
+                        f"components {componentNames} contributes to it."
                     )
                 continue
-            limitExpressions[(componentLimitID, rowNumber)] = (expression, bound, value)
-
-        def componentLimitConstraint(pyM, componentLimitID, rowNumber):
-            expression, bound, value = limitExpressions[(componentLimitID, rowNumber)]
             if bound == "lower":
-                return expression >= value
-            if bound == "upper":
-                return expression <= value
-            return expression == value
+                relations[componentLimitID] = expression >= value
+            elif bound == "upper":
+                relations[componentLimitID] = expression <= value
+            else:
+                relations[componentLimitID] = expression == value
+
+        def componentLimitConstraint(pyM, componentLimitID):
+            return relations[componentLimitID]
 
         pyM.componentLimitConstraint = pyomo.Constraint(
-            list(limitExpressions), rule=componentLimitConstraint
+            list(relations), rule=componentLimitConstraint
         )
-
-        def componentShareLimitConstraint(pyM, componentLimitID, rowNumber, group):
-            return shareExpressions[(componentLimitID, rowNumber, group)]
-
-        pyM.componentShareLimitConstraint = pyomo.Constraint(
-            list(shareExpressions), rule=componentShareLimitConstraint
-        )
-
-    def _componentShareExpressions(
-        self, pyM, componentLimitID, rowNumber, row, componentNames
-    ):
-        """Build the constraints of one share row, one per group of locations.
-
-        Each group's quantity is bounded by the row's fraction of the quantity
-        over all eligible locations. The groups come from componentLimitGrouping;
-        without a column for the ID, and for a location without a label, each
-        location is its own group.
-
-        :returns: dict of (componentLimitID, rowNumber, group) to pyomo relation
-        """
-        total = self._componentLimitExpression(
-            pyM, componentLimitID, row, componentNames
-        )
-        if isinstance(total, (int, float)):
-            # no variable contributes anywhere, so every share holds
-            return {}
-        locations = self._eligibleComponentLimitLocations(componentLimitID)
-        grouping = self.processedComponentLimitGrouping
-        groups = {}
-        for loc in locations:
-            label = loc
-            if grouping is not None and componentLimitID in grouping.columns:
-                if pd.notna(grouping.loc[loc, componentLimitID]):
-                    label = grouping.loc[loc, componentLimitID]
-            groups.setdefault(label, []).append(loc)
-
-        relations = {}
-        for label, groupLocations in groups.items():
-            groupExpression = self._componentLimitExpression(
-                pyM, componentLimitID, row, componentNames, locations=groupLocations
-            )
-            if row["bound"] == "shareMax":
-                # a group without variable contributes 0, which never exceeds a share
-                if isinstance(groupExpression, (int, float)):
-                    continue
-                relation = groupExpression <= row["value"] * total
-            else:
-                relation = groupExpression >= row["value"] * total
-            relations[(componentLimitID, rowNumber, label)] = relation
-        return relations
 
     def _componentLimitExpression(
         self, pyM, componentLimitID, row, componentNames, locations=None

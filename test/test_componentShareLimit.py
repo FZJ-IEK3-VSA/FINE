@@ -1,19 +1,19 @@
 """Tests for the share bounds ("shareMax"/"shareMin") of the componentLimit feature.
 
-The share bounds add an anti-concentration constraint of the form
+A share bound adds one anti-concentration constraint per componentLimitID:
 
-    e[group] <= value * sum_r e[r]      (shareMax)
-    e[group] >= value * sum_r e[r]      (shareMin)
+    sum_{r in eligible} e[r] <= value * sum_r e[r]      (shareMax)
+    sum_{r in eligible} e[r] >= value * sum_r e[r]      (shareMin)
 
 where ``e`` is either the annual operation or the capacity of the limited
-component(s), the sum runs over all eligible regions (the "universe", including
-the group itself) and ``group`` is either a single region (default) or a bucket of
-regions defined via ``componentLimitGrouping``.
+component(s) and the right-hand sum runs over all regions of the model.
 """
 
 import fine as fn
 import pandas as pd
 import pytest
+
+from fine.utils import ImplementedSolvers
 
 
 def _share_componentLimit(ID, value, limitType, bound="shareMax"):
@@ -94,16 +94,17 @@ def _wind_capacity_per_region(esM, locations):
     return {loc: float(cap.loc["wind", loc]) for loc in locations}
 
 
-def test_componentShareLimit_operation_per_region():
-    """ShareMax on operation, one constraint per region (no grouping)."""
+def test_componentShareLimit_operation():
+    """ShareMax on the operation of one region."""
     locations = ["r0", "r1", "r2"]
     # r0 cheapest -> without the share bound everything would be produced in r0
     costPerRegion = pd.Series({"r0": 0.001, "r1": 0.002, "r2": 0.003})
     alpha = 0.4
 
     componentLimit = _share_componentLimit("wind_share", alpha, "operation")
+    # only r0 is bounded, against the total over all regions
     componentLimitEligibility = pd.DataFrame(
-        1, index=sorted(locations), columns=["wind_share"]
+        {"wind_share": {"r0": 1, "r1": 0, "r2": 0}}
     )
 
     esM, locations = _build_el_esM(
@@ -124,33 +125,27 @@ def test_componentShareLimit_operation_per_region():
     )
     _add_cheap_grid(esM)
 
-    esM.optimize(timeSeriesAggregation=False, solver="glpk")
+    esM.optimize(
+        timeSeriesAggregation=False, solver=ImplementedSolvers.STANDARD_SOLVER.value
+    )
 
     prod = _wind_operation_per_region(esM, locations)
     total = sum(prod.values())
     assert total > 0
-    tol = 1e-4
-    # the anti-concentration bound holds for every region
-    for loc in locations:
-        assert prod[loc] <= alpha * total + tol * total
-    # the bound actually binds: the cheapest region is pushed down to its share
+    # the bound binds: the cheapest region is pushed down to its share
     assert prod["r0"] == pytest.approx(alpha * total, rel=1e-3)
 
 
-def test_componentShareLimit_operation_grouped():
-    """ShareMax on operation with a region->group mapping (per-country style)."""
+def test_componentShareLimit_operation_several_regions():
+    """ShareMax on the summed operation of several regions (per-country style)."""
     locations = ["r0", "r1", "r2", "r3"]
     costPerRegion = pd.Series({"r0": 0.001, "r1": 0.002, "r2": 0.003, "r3": 0.004})
     alpha = 0.6
 
     componentLimit = _share_componentLimit("wind_share", alpha, "operation")
+    # r0 and r1 together are bounded, against the total over all regions
     componentLimitEligibility = pd.DataFrame(
-        1, index=sorted(locations), columns=["wind_share"]
-    )
-    # two groups: A = {r0, r1}, B = {r2, r3}
-    groups = {"r0": "A", "r1": "A", "r2": "B", "r3": "B"}
-    componentLimitGrouping = pd.DataFrame({"wind_share": pd.Series(groups)}).reindex(
-        sorted(locations)
+        {"wind_share": {"r0": 1, "r1": 1, "r2": 0, "r3": 0}}
     )
 
     esM, locations = _build_el_esM(
@@ -158,7 +153,6 @@ def test_componentShareLimit_operation_grouped():
         demandRegion="r0",
         componentLimit=componentLimit,
         componentLimitEligibility=componentLimitEligibility,
-        componentLimitGrouping=componentLimitGrouping,
     )
     esM.add(
         fn.Source(
@@ -172,21 +166,19 @@ def test_componentShareLimit_operation_grouped():
     )
     _add_cheap_grid(esM)
 
-    esM.optimize(timeSeriesAggregation=False, solver="glpk")
+    esM.optimize(
+        timeSeriesAggregation=False, solver=ImplementedSolvers.STANDARD_SOLVER.value
+    )
 
     prod = _wind_operation_per_region(esM, locations)
     total = sum(prod.values())
     assert total > 0
-    tol = 1e-4
-    groupProd = {"A": prod["r0"] + prod["r1"], "B": prod["r2"] + prod["r3"]}
-    for g in ("A", "B"):
-        assert groupProd[g] <= alpha * total + tol * total
-    # the cheaper group A is pushed down to its share
-    assert groupProd["A"] == pytest.approx(alpha * total, rel=1e-3)
+    # the cheaper regions are pushed down to their share
+    assert prod["r0"] + prod["r1"] == pytest.approx(alpha * total, rel=1e-3)
 
 
 def test_componentShareLimit_capacity():
-    """ShareMax on capacity, one constraint per region."""
+    """ShareMax on the capacity of one region."""
     locations = ["r0", "r1", "r2"]
     alpha = 0.4
     # r0 cheapest capacity -> unconstrained, capacity concentrates in r0
@@ -194,7 +186,7 @@ def test_componentShareLimit_capacity():
 
     componentLimit = _share_componentLimit("wind_cap_share", alpha, "capacity")
     componentLimitEligibility = pd.DataFrame(
-        1, index=sorted(locations), columns=["wind_cap_share"]
+        {"wind_cap_share": {"r0": 1, "r1": 0, "r2": 0}}
     )
 
     esM, locations = _build_el_esM(
@@ -220,14 +212,14 @@ def test_componentShareLimit_capacity():
     )
     _add_cheap_grid(esM)
 
-    esM.optimize(timeSeriesAggregation=False, solver="glpk")
+    esM.optimize(
+        timeSeriesAggregation=False, solver=ImplementedSolvers.STANDARD_SOLVER.value
+    )
 
     cap = _wind_capacity_per_region(esM, locations)
     totalCap = sum(cap.values())
     assert totalCap > 0
-    tol = 1e-4
-    for loc in locations:
-        assert cap[loc] <= alpha * totalCap + tol * totalCap
+    assert cap["r0"] == pytest.approx(alpha * totalCap, rel=1e-3)
 
 
 def test_componentShareLimit_rejects_transmission():
@@ -255,7 +247,6 @@ def test_componentShareLimit_rejects_transmission():
             componentLimit,
             None,
             componentLimitEligibility2dim,
-            None,
             esM.locations,
         )
 
@@ -279,7 +270,7 @@ def test_componentShareLimit_rejects_balance():
     )
     with pytest.raises(ValueError, match="type='balance'"):
         fn.utils.checkAndSetComponentLimit(
-            esM, componentLimit, componentLimitEligibility, None, None, esM.locations
+            esM, componentLimit, componentLimitEligibility, None, esM.locations
         )
 
 
@@ -302,7 +293,6 @@ def test_componentShareLimit_rejects_value_outside_zero_to_one(value):
             esM,
             _share_componentLimit("wind_share", value, "capacity"),
             pd.DataFrame(1, index=sorted(locations), columns=["wind_share"]),
-            None,
             None,
             esM.locations,
         )

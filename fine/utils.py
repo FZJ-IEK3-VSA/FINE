@@ -96,7 +96,8 @@ def checkAndSetComponentLimitID(componentLimitID):
     if isinstance(componentLimitID, str):
         return [componentLimitID]
     if isinstance(componentLimitID, (list, tuple, set)):
-        componentLimitID = list(componentLimitID)
+        # a component counts once per limit, however often it names the ID
+        componentLimitID = list(dict.fromkeys(componentLimitID))
         if all(isinstance(ID, str) for ID in componentLimitID):
             return componentLimitID
     raise ValueError(
@@ -1898,7 +1899,6 @@ def checkAndSetComponentLimit(
     componentLimit,
     componentLimitEligibility,
     componentLimitEligibility2dim,
-    componentLimitGrouping,
     locations,
 ):
     """Check the componentLimit input arguments and return their processed form.
@@ -1924,32 +1924,15 @@ def checkAndSetComponentLimit(
         componentLimitID, or None
     :type componentLimitEligibility2dim: None or pd.DataFrame
 
-    :param componentLimitGrouping: group label per location and componentLimitID, or None
-    :type componentLimitGrouping: None or pd.DataFrame
-
     :param locations: locations of the energy system model
     :type locations: set of strings
 
-    :returns: the processed componentLimit, componentLimitEligibility,
-        componentLimitEligibility2dim and componentLimitGrouping
-    :rtype: tuple of four elements, each None or pd.DataFrame
+    :returns: the processed componentLimit, componentLimitEligibility and
+        componentLimitEligibility2dim
+    :rtype: tuple of three elements, each None or pd.DataFrame
     """
-    checkInvestmentPeriodParameters(
-        "componentLimit", componentLimit, esM.investmentPeriodNames
-    )
-    checkInvestmentPeriodParameters(
-        "componentLimitEligibility",
-        componentLimitEligibility,
-        esM.investmentPeriodNames,
-    )
-    checkInvestmentPeriodParameters(
-        "componentLimitGrouping",
-        componentLimitGrouping,
-        esM.investmentPeriodNames,
-    )
-
     # "lower"/"upper"/"fixed" compare against a fixed number; "shareMax"/"shareMin"
-    # compare against a fraction of the eligible total
+    # compare against a fraction of the total over all locations
     validBounds = ["lower", "upper", "fixed", *SHARE_BOUNDS]
     validTypes = ["capacity", "commissioning", "operation", "balance"]
 
@@ -1960,7 +1943,6 @@ def checkAndSetComponentLimit(
             for name, value in (
                 ("componentLimitEligibility", componentLimitEligibility),
                 ("componentLimitEligibility2dim", componentLimitEligibility2dim),
-                ("componentLimitGrouping", componentLimitGrouping),
             )
             if value is not None
         ]
@@ -1969,7 +1951,7 @@ def checkAndSetComponentLimit(
                 f"{', '.join(given)} given without componentLimit. They only "
                 "describe the rows of a componentLimit."
             )
-        return None, None, None, None
+        return None, None, None
     if all(frame is None for frame in eligibilityFrames):
         raise ValueError(
             "componentLimit needs componentLimitEligibility (locations), "
@@ -1990,6 +1972,16 @@ def checkAndSetComponentLimit(
     if not all(col in _componentLimit.columns for col in required_columns):
         raise ValueError(
             "componentLimit has to contain the columns 'value', 'bound', 'type', 'commodity'"
+        )
+
+    # each componentLimitID defines exactly one constraint
+    duplicateIDs = sorted(
+        {str(ID) for ID in _componentLimit.index[_componentLimit.index.duplicated()]}
+    )
+    if duplicateIDs:
+        raise ValueError(
+            "Each componentLimitID may appear only once in the index of "
+            f"componentLimit. Repeated: {duplicateIDs}."
         )
 
     invalidBounds = sorted(set(_componentLimit["bound"]) - set(validBounds))
@@ -2021,10 +2013,15 @@ def checkAndSetComponentLimit(
 
     # a commodity restricts the row to the components that carry it; an empty
     # cell, also one that came back from a file as "None" or NaN, means none
-    _componentLimit["commodity"] = [
-        None if pd.isna(commodity) or commodity in ("None", "") else commodity
-        for commodity in _componentLimit["commodity"]
-    ]
+    # object dtype, because pandas 3 would store a None in a string column as NaN
+    _componentLimit["commodity"] = pd.Series(
+        [
+            None if pd.isna(commodity) or commodity in ("None", "") else commodity
+            for commodity in _componentLimit["commodity"]
+        ],
+        index=_componentLimit.index,
+        dtype=object,
+    )
     unknownCommodities = sorted(
         {
             str(commodity)
@@ -2053,6 +2050,8 @@ def checkAndSetComponentLimit(
 
     # translate ip and ipEnd to internal IPs using esM.investmentPeriodNames
     ip_map = {esM.investmentPeriodNames[ip]: ip for ip in esM.investmentPeriods}
+    # a netCDF file gives the names of an object column back as strings, e.g. "2030"
+    ip_map.update({str(name): ip for name, ip in list(ip_map.items())})
     ip_map[None] = None
 
     # an empty ip or ipEnd may arrive as None or, after a round trip through
@@ -2209,7 +2208,7 @@ def checkAndSetComponentLimit(
             "whose total is signed. Offending componentLimitID(s): "
             f"{shareOfBalance}."
         )
-    # a share bounds groups of locations; connections have no groups
+    # share bounds are defined over locations only
     if componentLimitEligibility2dim is not None:
         shareOverConnections = sorted(
             str(ID)
@@ -2218,8 +2217,8 @@ def checkAndSetComponentLimit(
         )
         if shareOverConnections:
             raise ValueError(
-                "Share bounds ('shareMax'/'shareMin') are summed over groups of "
-                "locations and cannot use componentLimitEligibility2dim. Offending "
+                "Share bounds ('shareMax'/'shareMin') are summed over locations "
+                "and cannot use componentLimitEligibility2dim. Offending "
                 f"componentLimitID(s): {shareOverConnections}."
             )
 
@@ -2243,22 +2242,10 @@ def checkAndSetComponentLimit(
                 f"componentLimitID '{ID}'."
             )
 
-    if componentLimitGrouping is not None:
-        if not isinstance(componentLimitGrouping, pd.DataFrame):
-            raise TypeError(
-                "The componentLimitGrouping input argument has to be a pandas.DataFrame."
-            )
-        # the grouping maps every model location to a group label
-        if set(locations) != set(componentLimitGrouping.index):
-            raise ValueError(
-                "componentLimitGrouping does not have the same locations as the model"
-            )
-
     return (
         _componentLimit,
         componentLimitEligibility,
         componentLimitEligibility2dim,
-        componentLimitGrouping,
     )
 
 
@@ -2755,10 +2742,7 @@ def preprocess2dimData(data, mapC=None, locationalEligibility=None, discard=True
 
                 data_ = pd.Series(data_, index=index)
                 return data_.sort_index()
-            # drop the pairs that mapC names but `data` does not cover. Without
-            # this they end up as NaN rows in the 2dim series, which later reads
-            # as a value of zero rather than as "no connection here".
-            data_ = pd.Series(mapC).apply(lambda loc: data[loc[0]][loc[1]]).dropna()
+            data_ = pd.Series(mapC).apply(lambda loc: data[loc[0]][loc[1]])
             return data_.sort_index()
         if isinstance(data, float) and locationalEligibility is not None:
             data_ = data * locationalEligibility

@@ -973,11 +973,6 @@ def _esM_with_component_limit():
             columns=["gridLimit"],
             data=[[1], [1]],
         ),
-        componentLimitGrouping=pd.DataFrame(
-            index=sorted(locations),
-            columns=["capLimit"],
-            data=[["DE"], ["FR"]],
-        ),
     )
     esM.add(
         fn.Source(
@@ -1004,7 +999,7 @@ def _esM_with_component_limit():
 def test_componentLimit_netcdf_roundtrip(tmp_path):
     """Write an esM that uses componentLimit to netCDF and read it back.
 
-    The four esM level componentLimit arguments and the per component
+    The three esM level componentLimit arguments and the per component
     componentLimitID all have to come back unchanged.
     """
     test_esM = str(tmp_path / "test_esM.nc")
@@ -1026,13 +1021,27 @@ def test_componentLimit_netcdf_roundtrip(tmp_path):
         esm_original.componentLimitEligibility2dim,
         esm_from_netcdf.componentLimitEligibility2dim,
     )
-    assert_frame_equal(
-        esm_original.componentLimitGrouping, esm_from_netcdf.componentLimitGrouping
-    )
     assert esm_from_netcdf.getComponent("PV").componentLimitID == [
         "capLimit",
         "opLimit",
     ]
+
+
+def test_componentLimit_netcdf_roundtrip_object_ip(tmp_path):
+    """An object column comes back from netCDF as strings; its ip names still have to work."""
+    test_esM = str(tmp_path / "test_esM.nc")
+
+    esm_original = _esM_with_component_limit()
+    # a DataFrame built row by row holds its ip names in an object column
+    esm_original.componentLimit = esm_original.componentLimit.astype({"ip": object})
+    xrIO.writeEnergySystemModelToNetCDF(
+        esm_original, outputFilePath=test_esM, overwriteExisting=True
+    )
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
+
+    assert_frame_equal(
+        esm_original.processedComponentLimit, esm_from_netcdf.processedComponentLimit
+    )
 
 
 def test_balanceLimit_netcdf_roundtrip(tmp_path):

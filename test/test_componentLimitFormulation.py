@@ -55,8 +55,7 @@ def _limitConstraints(esM, ID="L"):
     """Return (lower, upper, coefficients) of every componentLimit constraint of ID."""
     constraints = []
     for con in esM.pyM.component_data_objects(pyomo.Constraint, active=True):
-        name = con.parent_component().name
-        if "omponentLimit" not in name and "omponentShareLimit" not in name:
+        if "omponentLimit" not in con.parent_component().name:
             continue
         index = con.index()
         if (index[0] if isinstance(index, tuple) else index) != ID:
@@ -385,20 +384,23 @@ def test_componentLimit_bounds(componentLimit_esM_factory, bound, expectedBounds
     assert (lower, upper) == expectedBounds
 
 
-def test_componentLimit_builds_one_constraint_per_row(componentLimit_esM_factory):
-    """Rows of one ID are separate constraints, even if they are identical."""
-    rows = pd.concat([_limitRow("capacity"), _limitRow("capacity")])
-    esM = _declare(_build(componentLimit_esM_factory, rows, ["Src"], locs=["R1"]))
-    assert len(_limitConstraints(esM)) == 2
-
-
 @pytest.mark.parametrize(
-    "rowArgs, members, where",
+    "rowArgs, members, where, message",
     [
-        (dict(typ="operation"), ["Line"], ("locs", ["R1"])),
-        (dict(typ="balance"), ["Conv"], ("locs", ["R1"])),
-        (dict(typ="capacity", bound="lower"), ["Snk"], ("locs", ["R1"])),
-        (dict(typ="capacity", bound="fixed"), ["Snk"], ("locs", ["R1"])),
+        (dict(typ="operation"), ["Line"], ("locs", ["R1"]), "summed over connections"),
+        (dict(typ="balance"), ["Conv"], ("locs", ["R1"]), "Set the row's commodity"),
+        (
+            dict(typ="capacity", bound="lower"),
+            ["Snk"],
+            ("locs", ["R1"]),
+            "cannot be satisfied",
+        ),
+        (
+            dict(typ="capacity", bound="fixed"),
+            ["Snk"],
+            ("locs", ["R1"]),
+            "cannot be satisfied",
+        ),
     ],
     ids=[
         "operation_of_line_over_locations",
@@ -408,12 +410,12 @@ def test_componentLimit_builds_one_constraint_per_row(componentLimit_esM_factory
     ],
 )
 def test_componentLimit_rejected_when_declared(
-    componentLimit_esM_factory, rowArgs, members, where
+    componentLimit_esM_factory, rowArgs, members, where, message
 ):
     esM = _build(
         componentLimit_esM_factory, _limitRow(**rowArgs), members, locs=where[1]
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         _declare(esM)
 
 
@@ -470,21 +472,6 @@ def test_componentLimit_rejected_when_created(
             )
 
 
-def _shareConstraints(esM):
-    """Return {group: (lower, upper, coefficients)} of the share constraints of "L"."""
-    constraints = {}
-    for con in esM.pyM.componentShareLimitConstraint.values():
-        repn = generate_standard_repn(con.body, compute_values=True)
-        coefficients = {
-            var.name: coef for var, coef in zip(repn.linear_vars, repn.linear_coefs)
-        }
-        constant = pyomo.value(repn.constant)
-        lower = None if con.lower is None else pyomo.value(con.lower) - constant
-        upper = None if con.upper is None else pyomo.value(con.upper) - constant
-        constraints[con.index()[2]] = (lower, upper, coefficients)
-    return constraints
-
-
 def _normalised(lower, upper, coefficients):
     """Scale a one-sided constraint to the form  terms <= 0."""
     sign = 1 if lower is None else -1
@@ -493,60 +480,57 @@ def _normalised(lower, upper, coefficients):
     return {name: pytest.approx(sign * coef) for name, coef in coefficients.items()}
 
 
-def test_componentShareLimit_per_location(componentLimit_esM_factory):
-    """shareMax: each location holds at most the share of the eligible total."""
+def test_componentShareLimit_one_location(componentLimit_esM_factory):
+    """shareMax: the eligible location holds at most the share of the total."""
     esM = _declare(
         _build(
             componentLimit_esM_factory,
             _limitRow("capacity", value=0.4, bound="shareMax"),
             ["Src"],
-            locs=["R1", "R2"],
+            locs=["R1"],
         )
     )
-    constraints = _shareConstraints(esM)
-    assert set(constraints) == {"R1", "R2"}
+    (constraint,) = _limitConstraints(esM)
     # cap[R1] <= 0.4 * (cap[R1] + cap[R2])
-    assert _normalised(*constraints["R1"]) == {
+    assert _normalised(*constraint) == {
         "cap_srcSnk[R1,Src,0]": 0.6,
         "cap_srcSnk[R2,Src,0]": -0.4,
     }
 
 
-def test_componentShareLimit_grouped(componentLimit_esM_factory):
-    """With a grouping, the share bounds each group instead of each location."""
-    grouping = pd.DataFrame({"L": ["A", "A", "B"]}, index=LOCATIONS)
+def test_componentShareLimit_several_locations(componentLimit_esM_factory):
+    """shareMax: the eligible locations together hold at most the share of the total."""
     esM = _declare(
-        componentLimit_esM_factory(
+        _build(
+            componentLimit_esM_factory,
             _limitRow("capacity", value=0.7, bound="shareMax"),
-            pd.DataFrame(1, index=LOCATIONS, columns=["L"]),
-            members={"Conv": ["L"]},
-            grouping=grouping,
+            ["Conv"],
+            locs=["R1", "R2"],
         )
     )
-    constraints = _shareConstraints(esM)
-    assert set(constraints) == {"A", "B"}
+    (constraint,) = _limitConstraints(esM)
     # cap[R1] + cap[R2] <= 0.7 * (cap[R1] + cap[R2] + cap[R3])
-    assert _normalised(*constraints["A"]) == {
+    assert _normalised(*constraint) == {
         "cap_conv[R1,Conv,0]": 0.3,
         "cap_conv[R2,Conv,0]": 0.3,
         "cap_conv[R3,Conv,0]": -0.7,
     }
 
 
-def test_componentShareMin_group_without_variable(componentLimit_esM_factory):
-    """A shareMin group that cannot contribute forces the total to 0."""
+def test_componentShareMin_without_variable(componentLimit_esM_factory):
+    """A shareMin whose eligible locations cannot contribute forces the total to 0."""
     esM = _declare(
         _build(
             componentLimit_esM_factory,
             _limitRow("capacity", value=0.3, bound="shareMin"),
             ["Src"],
             # Src is not eligible in R3
-            locs=["R1", "R2", "R3"],
+            locs=["R3"],
         )
     )
-    constraints = _shareConstraints(esM)
+    (constraint,) = _limitConstraints(esM)
     # 0 >= 0.3 * (cap[R1] + cap[R2])
-    assert _normalised(*constraints["R3"]) == {
+    assert _normalised(*constraint) == {
         "cap_srcSnk[R1,Src,0]": 0.3,
         "cap_srcSnk[R2,Src,0]": 0.3,
     }

@@ -112,7 +112,7 @@ An identifier must appear in exactly one of the two eligibility frames.
 
 ### The limit constraint
 
-Each row of $\text{componentLimit}$ belongs to one identifier $\text{j}$ and builds one constraint
+Each identifier $\text{j}$ has exactly one row in $\text{componentLimit}$, which builds one constraint
 
 $$
 \sum\limits_{\text{c}~\in~\mathcal{C}^\text{j}} E^\text{type}_\text{c,j} ~\lesseqgtr~ \text{value}~,
@@ -221,29 +221,31 @@ cannot be a member, because its balance exists only per commodity.
 ### Share bounds
 
 The bounds `"shareMax"` and `"shareMin"` bound a share instead of an absolute amount, for example to
-keep a technology from concentrating in one region. The eligible locations $\mathcal{L}^\text{j}$ are
-split into groups $\mathcal{G}$: by the labels in the column of $\text{j}$ in
-$\text{componentLimitGrouping}$, or, without such a column, one group per location. A location without a
-label forms its own group. Each group builds one constraint
+keep a technology from concentrating in one region. The row builds one constraint that compares the sum
+over the eligible locations $\mathcal{L}^\text{j}$ with the same sum over all locations $\mathcal{L}$
+of the model:
 
 $$
-\sum\limits_{\text{c}~\in~\mathcal{C}^\text{j}} E^\text{type}_\text{c,G} ~\lesseqgtr~
-\text{value} \cdot \sum\limits_{\text{c}~\in~\mathcal{C}^\text{j}} E^\text{type}_\text{c,j}~,
+\sum\limits_{\text{c}~\in~\mathcal{C}^\text{j}} E^\text{type}_\text{c,j} ~\lesseqgtr~
+\text{value} \cdot \sum\limits_{\text{c}~\in~\mathcal{C}^\text{j}} E^\text{type}_\text{c,}\mathcal{L}~,
 $$
 
-where $E^\text{type}_\text{c,G}$ is the contribution of component $\text{c}$ over the locations of the
-group, $\lesseqgtr$ is $\leq$ for `"shareMax"` and $\geq$ for `"shareMin"`, and $\text{value}$ is a
+where $E^\text{type}_\text{c,}\mathcal{L}$ is the contribution of component $\text{c}$ over all
+locations, $\lesseqgtr$ is $\leq$ for `"shareMax"` and $\geq$ for `"shareMin"`, and $\text{value}$ is a
 fraction between 0 and 1. A share is only meaningful for quantities that are never negative, so share
 bounds are allowed for the types `"capacity"`, `"commissioning"` and `"operation"`, not for
-`"balance"`, and only over locations.
+`"balance"`, and only over locations. To bound the shares of several regions, give each region its own
+identifier.
 
-A group to which no variable contributes has nothing to bound under `"shareMax"`. Under `"shareMin"` it
-still builds its constraint, which then requires the total to be 0.
+If no variable contributes over $\mathcal{L}^\text{j}$, a `"shareMax"` row has nothing to bound and
+builds no constraint. A `"shareMin"` row still builds its constraint, which then requires the total to
+be 0.
 
 ### Rejected rows
 
 A row is rejected with an error if
 
+- its identifier appears in more than one row,
 - its identifier appears in neither or in both eligibility frames, or no location or connection is
   marked eligible for it,
 - its $\text{value}$ is not a finite number,
