@@ -13,7 +13,7 @@ def test_componentLimitConstraint(multi_node_test_esM_init):
 
     # We are constructing 3 componentLimits
     # 1. LIM1: Capacity limit of 20 for Wind (offshore) in locations cluster_0, cluster_1, cluster_2
-    # 2. LIM2: Operation limit of 10000 for Wind (onshore) in locations cluster_5, cluster_6, cluster_7
+    # 2. LIM2: Operation limit of 5000 for Wind (onshore) in locations cluster_5, cluster_6, cluster_7
     # 3. LIM3: Fixed capacity limit of 10 for Wind (offshore) and Wind (onshore) combined in locations cluster_0, cluster_1
 
     # componentLimit is a single DataFrame; "ip"/"ipEnd" are internal investment
@@ -23,7 +23,7 @@ def test_componentLimitConstraint(multi_node_test_esM_init):
         index=["LIM1", "LIM2", "LIM3"],
         data=[
             [20, "upper", "capacity", None, 0, None],
-            [10000, "upper", "operation", None, 0, None],
+            [5000, "upper", "operation", None, 0, None],
             [10, "fixed", "capacity", None, 0, None],
         ],
     )
@@ -67,7 +67,9 @@ def test_componentLimitConstraint(multi_node_test_esM_init):
         rescaleClusterPeriods=True,
     )
 
-    multi_node_test_esM_init.optimize(timeSeriesAggregation=True, solver="glpk")
+    multi_node_test_esM_init.optimize(
+        timeSeriesAggregation=True, solver=ImplementedSolvers.STANDARD_SOLVER.value
+    )
 
     _data = multi_node_test_esM_init.componentModelingDict[
         "SourceSinkModel"
@@ -90,7 +92,8 @@ def test_componentLimitConstraint(multi_node_test_esM_init):
         .index
     )
     value = _data.loc[("Wind (onshore)", elig), :].sum().sum()
-    assert np.greater_equal(10000, np.round(value, 0))
+    # binds, so the annual operation weights each typical period by its occurrences
+    assert np.isclose(5000, value)
 
     _data = multi_node_test_esM_init.componentModelingDict[
         "SourceSinkModel"
@@ -181,7 +184,9 @@ def test_componentLimit_through_public_api():
         )
     )
 
-    esM.optimize(timeSeriesAggregation=False, solver="glpk")
+    esM.optimize(
+        timeSeriesAggregation=False, solver=ImplementedSolvers.STANDARD_SOLVER.value
+    )
 
     capacities = esM.componentModelingDict[
         "SourceSinkModel"
@@ -470,7 +475,7 @@ def test_componentLimit_transmission_operation_on_connections():
 
 
 def _esMWithLimitInput(
-    limitRows=None, eligibility="default", eligibility2dim=None, grouping=None, **kw
+    limitRows=None, eligibility="default", eligibility2dim=None, **kw
 ):
     """Create a three-period, two-region esM with the given componentLimit input."""
     columns = ["value", "bound", "type", "commodity", "ip", "ipEnd"]
@@ -494,7 +499,6 @@ def _esMWithLimitInput(
         componentLimit=componentLimit,
         componentLimitEligibility=eligibility,
         componentLimitEligibility2dim=eligibility2dim,
-        componentLimitGrouping=grouping,
         **kw,
     )
 
@@ -513,6 +517,18 @@ _CONNECTIONS = pd.MultiIndex.from_tuples([("R1", "R2"), ("R2", "R1")])
         ({"limitRows": _row(ip=None)}, "has to name an investment period"),
         ({"limitRows": _row(value=np.nan)}, "finite number"),
         ({"limitRows": _row(value="many")}, "finite number"),
+        (
+            {
+                "limitRows": {
+                    "index": ["L", "L"],
+                    "data": [
+                        [1.0, "lower", "operation", None, 2020, None],
+                        [2.0, "upper", "operation", None, 2020, None],
+                    ],
+                }
+            },
+            "only once",
+        ),
         (
             {"limitRows": _row(ipEnd=2030), "stochasticModel": True},
             "stochastic model",
@@ -592,13 +608,14 @@ def test_componentLimit_accepts_rows_with_and_without_ipEnd():
     read as "not set".
     """
     esM = _esMWithLimitInput(
+        eligibility=pd.DataFrame(1, index=["R1", "R2"], columns=["L", "M"]),
         limitRows={
-            "index": ["L", "L"],
+            "index": ["L", "M"],
             "data": [
                 [1.0, "upper", "operation", None, 2020, None],
                 [1.0, "upper", "operation", None, 2020, 2030],
             ],
-        }
+        },
     )
     ipEnd = esM.processedComponentLimit["ipEnd"]
     assert pd.isna(ipEnd.iloc[0])

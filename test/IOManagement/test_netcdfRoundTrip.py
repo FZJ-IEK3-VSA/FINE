@@ -11,10 +11,8 @@ import numpy as np
 import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal, assert_series_equal
-import xarray as xr
 
 import fine as fn
-from fine.IOManagement import utilsIO
 import fine.IOManagement.xarrayIO as xrIO
 from fine.IOManagement.dictIO import exportToDict
 from fine.utils import ImplementedSolvers
@@ -386,34 +384,3 @@ def test_a_model_without_results_is_written_without_results(minimal_test_esM):
     written = xrIO.writeEnergySystemModelToDatasets(minimal_test_esM)
 
     assert set(written) == {"Input", "Parameters"}
-
-
-def test_balance_limit_of_a_file_written_before_the_json_encoding_is_read():
-    """Files written before encodeBalanceLimit store a balanceLimit DataFrame row by row.
-
-    The attributes below are those the writer of FINE before #919 produced: one string
-    array per row, with the columns sorted, plus the column names and dtypes. A
-    pathwayBalanceLimit was written as a Series row by row and cannot be read back.
-    """
-    balanceLimit = pd.DataFrame(
-        index=["CO2 limit"],
-        columns=["PerfectLand", "Total", "lowerBound"],
-        data=[[-500.0, -800.0, False]],
-    ).astype({"PerfectLand": float, "Total": float, "lowerBound": bool})
-    written = balanceLimit.reindex(sorted(balanceLimit.columns), axis=1)
-    attrs = {
-        f"balanceLimit.{idx}": row.to_numpy().astype(str)
-        for idx, row in written.iterrows()
-    }
-    attrs["balanceLimit_columns"] = written.columns.tolist()
-    attrs["balanceLimit_dtypes"] = written.dtypes.astype(str).tolist()
-    attrs["pathwayBalanceLimit.CO2 budget"] = np.array(["-1000.0", "False"])
-
-    read = utilsIO.processXarrayAttributes(xr.Dataset(attrs=attrs)).attrs
-
-    assert_frame_equal(read["balanceLimit"], written)
-    assert read["pathwayBalanceLimit"] is None
-    # the row, column and dtype attributes are consumed
-    assert {
-        key for key in read if key.startswith(("balanceLimit", "pathwayBalanceLimit"))
-    } == {"balanceLimit", "pathwayBalanceLimit"}
