@@ -323,6 +323,51 @@ def checkConnectionIndex(data, locationalEligibility):
     return data
 
 
+def checkNoEmptyConnectionValues(name, data, mapC, locationalEligibility):
+    """Reject a transmission parameter matrix that leaves an eligible connection empty.
+
+    A parameter given as a location x location matrix holds the value of the
+    connection loc1_loc2 in column loc1 and row loc2. An empty (NaN or missing)
+    value on a connection that is not eligible is accepted: the connection is
+    never built. On an eligible connection it is an input error. Left alone, it
+    either becomes 0 later on (e.g. a distance of 0 makes the line free) or
+    reaches the solver as NaN.
+
+    :param name: name of the parameter, used in the error message
+    :type name: string
+
+    :param data: the parameter as given by the user. Only a DataFrame, or a dict
+        of DataFrames keyed by year or investment period, is checked.
+
+    :param mapC: the connections of the component, as {"loc1_loc2": (loc1, loc2)}
+    :type mapC: dict
+
+    :param locationalEligibility: the eligible connections of the component
+    :type locationalEligibility: pd.Series
+    """
+    frames = data.items() if isinstance(data, dict) else [(None, data)]
+    for key, frame in frames:
+        if not isinstance(frame, pd.DataFrame):
+            continue
+        empty = [
+            f"{connection} (column '{loc1}', row '{loc2}')"
+            for connection, (loc1, loc2) in sorted(mapC.items())
+            if connection in locationalEligibility.index
+            and (
+                loc1 not in frame.columns
+                or loc2 not in frame.index
+                or pd.isna(frame.at[loc2, loc1])
+            )
+        ]
+        if empty:
+            where = "" if key is None else f" for {key}"
+            raise ValueError(
+                f"The {name} matrix{where} has no value for the eligible "
+                f"connection(s) {', '.join(empty)}. Give a value, or mark the "
+                "connection as not eligible in locationalEligibility."
+            )
+
+
 def checkCommodities(esM, commodities):
     """Check if the commodity is considered in the energy system model."""
     if not commodities.issubset(esM.commodities):
