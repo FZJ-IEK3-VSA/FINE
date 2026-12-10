@@ -398,11 +398,10 @@ def test_getOptimalValues_covers_the_subclass_variables_of_every_class():
         "discretizationSegmentBinVariablesOptimum",
     } <= set(partload.getOptimalValues("all", ip=0))
 
-    # an unrecognised name returns every variable, as documented
-    assert "phaseAngleVariablesOptimum" in lopf.getOptimalValues("nonsense", ip=0)
-    assert "discretizationPointVariablesOptimum" in partload.getOptimalValues(
-        "nonsense", ip=0
-    )
+    # an unrecognised name raises
+    for model in (lopf, partload):
+        with pytest.raises(ValueError, match="Unknown variable name 'nonsense'"):
+            model.getOptimalValues("nonsense", ip=0)
     # a single named variable still returns just that one entry
     assert "values" in lopf.getOptimalValues("capacityVariablesOptimum", ip=0)
     assert "values" in partload.getOptimalValues("capacityVariablesOptimum", ip=0)
