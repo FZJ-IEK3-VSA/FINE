@@ -18,7 +18,7 @@ from pyomo.contrib.appsi.solvers import Highs
 import tsam
 from tsam import ClusterConfig, ExtremeConfig, SegmentConfig
 
-from fine import utils
+from fine import infeasibilityPrechecks, utils
 from fine.utils import ImplementedSolvers
 
 # Deprecation shim, removed together with the ETHOS.TSAM 3.x keywords.
@@ -1949,6 +1949,7 @@ class EnergySystemModel:
         timeSeriesAggregation=False,
         relaxIsBuiltBinary=False,
         relevanceThreshold=None,
+        runInfeasibilityPrechecks=True,
     ):
         """Declare the optimization problem belonging to the specified energy system for which a pyomo concrete model
         instance is built and filled with.
@@ -1976,6 +1977,14 @@ class EnergySystemModel:
         :param relevanceThreshold: Force operation parameters to be 0 if values are below the relevance threshold.
             |br| * the default value is None
         :type relevanceThreshold: float (>=0) or None
+
+        :param runInfeasibilityPrechecks: states if the model should be checked for setups
+            which are provably infeasible before the optimization problem is declared.
+            A detected problem raises a ValueError, or only a warning if the model
+            contains a conversion cycle which no source reaches. The checks are
+            skipped if timeSeriesAggregation is True or a relevanceThreshold is given.
+            |br| * the default value is True
+        :type runInfeasibilityPrechecks: boolean
         """
         # Get starting time of the optimization to, later on, obtain the total run time of the optimize function call
         timeStart = time.time()
@@ -1990,6 +1999,23 @@ class EnergySystemModel:
             segmentation = self.segmentation
         else:
             segmentation = False
+
+        ################################################################################################################
+        #                                         Run feasibility pre-check                                            #
+        ################################################################################################################
+
+        # Detect provably infeasible model setups before building the problem. The
+        # checks evaluate the full time series, so they do not apply to an aggregation
+        # or to operation rates which a relevanceThreshold sets to 0.
+        if runInfeasibilityPrechecks and (timeSeriesAggregation or relevanceThreshold):
+            utils.output(
+                "The infeasibility pre-checks are skipped because time series "
+                "aggregation or a relevanceThreshold is used.",
+                self.verboseLogLevel,
+                0,
+            )
+        elif runInfeasibilityPrechecks:
+            infeasibilityPrechecks.runInfeasibilityPrechecks(self)
 
         ################################################################################################################
         #                           Initialize mathematical model (ConcreteModel) instance                             #
@@ -2112,6 +2138,7 @@ class EnergySystemModel:
         warmstart=False,
         relevanceThreshold=None,
         includePerformanceSummary=False,
+        runInfeasibilityPrechecks=True,
     ):
         """Optimize the specified energy system for which a pyomo ConcreteModel instance is built or called upon.
         A pyomo instance is optimized with the specified inputs, and the optimization results are further
@@ -2199,6 +2226,14 @@ class EnergySystemModel:
             |br| * the default value is False
         :type includePerformanceSummary: boolean
 
+        :param runInfeasibilityPrechecks: states if the model should be checked for setups
+            which are provably infeasible before the optimization problem is declared.
+            A detected problem raises a ValueError, or only a warning if the model
+            contains a conversion cycle which no source reaches. The checks are
+            skipped if timeSeriesAggregation is True or a relevanceThreshold is given.
+            |br| * the default value is True
+        :type runInfeasibilityPrechecks: boolean
+
         Last edited: November 16, 2023
         |br| @author: FINE Developer Team (FZJ IEK-3)
         """
@@ -2214,6 +2249,7 @@ class EnergySystemModel:
             warmstart,
             relevanceThreshold,
             includePerformanceSummary,
+            runInfeasibilityPrechecks,
         )
         solver, solver_info = self._runOptimization(
             logFileName,
@@ -2242,6 +2278,7 @@ class EnergySystemModel:
         warmstart,
         relevanceThreshold,
         includePerformanceSummary,
+        runInfeasibilityPrechecks,
     ):
         """Prepare the optimization run of the optimize function.
 
@@ -2265,6 +2302,7 @@ class EnergySystemModel:
                 timeSeriesAggregation=timeSeriesAggregation,
                 relaxIsBuiltBinary=relaxIsBuiltBinary,
                 relevanceThreshold=relevanceThreshold,
+                runInfeasibilityPrechecks=runInfeasibilityPrechecks,
             )
         elif self.pyM is None:
             raise TypeError(
@@ -2543,11 +2581,7 @@ class EnergySystemModel:
 
             # iterate over investment periods, to get yearly results
             for key, mdl in self.componentModelingDict.items():
-                if not isinstance(mdl._capacityVariablesOptimum, dict):
-                    mdl._capacityVariablesOptimum = {}
                 __t = time.time()
-                # if _capacityVariablesOptimum is not a dict, convert to dict
-                # (if single year system is optimized several times)
 
                 # Result pipeline: read the solved variables, derive the economics from
                 # them and assemble the summary as a view of both. The phases are driven
@@ -2556,10 +2590,9 @@ class EnergySystemModel:
                 mdl.extractRawResults(self, self.pyM)
                 mdl.deriveEconomics(self, self.pyM)
                 mdl.buildOptimizationSummary(self)
-                # Rename the internal _*VariablesOptimum/_optSummary attributes to their
-                # public names. This is driven from here, once per modeling class, so that
-                # it cannot be forgotten by a modeling class.
-                mdl._convertOptimalValueNames(self)
+                # Publish the summary as optSummary. This is driven from here, once per
+                # modeling class, so that it cannot be forgotten by a modeling class.
+                mdl._publishOptimizationSummary(self)
                 outputString = (
                     ("for {:" + w + "}").format(key + " ...")
                     + "(%.4f" % (time.time() - __t)
