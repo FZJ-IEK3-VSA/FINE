@@ -33,6 +33,10 @@ DUPLICATE_OPTIMUM_VARIABLES = frozenset(DUPLICATE_OPTIMUM_SUMMARY_ROWS.values())
 OPTIMUM_ONLY_VARIABLES = frozenset(RENAMED_OPTIMUM_VARIABLES.values())
 
 
+# Name of the variable that holds the shadow prices in the netCDF group "ShadowPrices".
+SHADOW_PRICE_VARIABLE = "shadowPrices"
+
+
 def _warnDeprecatedOptSumOutputLevel(optSumOutputLevel):
     """Warn that the ``optSumOutputLevel`` parameter of the result export has no effect anymore.
 
@@ -306,6 +310,17 @@ def writeDatasetsToNetCDF(
                 group=group_path,
                 # Use mode='a' to append datasets to existing file. Variables will be overwritten.
                 mode=mode,
+            )
+
+        elif group == "ShadowPrices":
+            # One DataArray (dims component, space, time, ip), written as the variable
+            # SHADOW_PRICE_VARIABLE of its own group.
+            shadow_prices = datasets[group].to_dataset(name=SHADOW_PRICE_VARIABLE)
+            shadow_prices.to_netcdf(
+                path=f"{outputFilePath}",
+                group=f"{groupPrefix}/{group}" if groupPrefix else group,
+                mode=mode,
+                encoding={SHADOW_PRICE_VARIABLE: {"zlib": True, "complevel": 5}},
             )
 
         elif group == "Results":
@@ -881,6 +896,14 @@ def readNetCDFToDatasets(filePath="my_esm.nc", groupPrefix=None, lazy_load=False
             xr_dss["PerformanceSummary"] = xr.load_dataset(
                 filePath, group=f"{groupPrefix}/PerformanceSummary"
             )
+
+    # read shadow prices from netcdf (if exists), as the DataArray that
+    # writeEnergySystemModelToDatasets returns
+    if "ShadowPrices" in group_keys:
+        xr_dss["ShadowPrices"] = loader(
+            filePath,
+            group=f"{groupPrefix}/ShadowPrices" if groupPrefix else "ShadowPrices",
+        )[SHADOW_PRICE_VARIABLE]
 
     return xr_dss
 
