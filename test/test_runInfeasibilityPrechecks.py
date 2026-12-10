@@ -1054,8 +1054,23 @@ def test_stock_decommissioned_in_first_period_is_not_guaranteed(
     assert bool(_problems(esM, "checkTimeStepBalance")) == isInfeasible
 
 
-def test_storage_discharge_time_series_replaces_discharge_rate():
-    """FINE bounds the discharge by 10 * 0.5 instead of 10 * dischargeRate."""
+@pytest.mark.parametrize(
+    "storageKwargs",
+    [
+        {"capacityFix": 10, "dischargeOpRateMax": _profile([0.0, 0.5, 0.0, 0.5])},
+        {
+            "hasCapacityVariable": False,
+            "dischargeOpRateFix": _profile([0.0] * 4),
+            "dischargeOpRateMax": _profile([0.0, 5.0, 0.0, 5.0]),
+        },
+    ],
+    ids=["capacityVariable", "fixAndMaxWithoutCapacityVariable"],
+)
+def test_storage_discharge_time_series_replaces_discharge_rate(storageKwargs):
+    """FINE bounds the discharge by 10 * 0.5 instead of 10 * dischargeRate, and
+    without a capacity variable it uses dischargeOpRateMax and ignores
+    dischargeOpRateFix.
+    """
     esM = _small_esM(["electricity"], numberOfTimeSteps=4)
     esM.add(
         fn.Source(
@@ -1080,23 +1095,22 @@ def test_storage_discharge_time_series_replaces_discharge_rate():
             esM=esM,
             name="Battery",
             commodity="electricity",
-            capacityFix=10,
             dischargeRate=0.1,
-            dischargeOpRateMax=_profile([0.0, 0.5, 0.0, 0.5]),
+            **storageKwargs,
         )
     )
     runInfeasibilityPrechecks(esM)
 
 
 def test_transmission_operation_rate_above_one():
-    """FINE bounds the transmission by 10 * 1.5, so the demand of 12 at B can
-    be met, also within the balance limit of at least 12 at B.
+    """FINE bounds the transmission by 10 * 3, so the demand of 25 at B and the
+    balance limit of at least 50 at B can be met.
     """
     esM = _small_esM(
         ["electricity"],
         locations=("A", "B"),
         balanceLimit=pd.DataFrame(
-            {"A": [None], "B": [24.0], "lowerBound": [1]}, index=["import"]
+            {"A": [None], "B": [50.0], "lowerBound": [1]}, index=["import"]
         ),
     )
     esM.add(
@@ -1114,7 +1128,7 @@ def test_transmission_operation_rate_above_one():
             name="Demand",
             commodity="electricity",
             hasCapacityVariable=False,
-            operationRateFix=pd.DataFrame({"A": [0.0, 0.0], "B": [12.0, 12.0]}),
+            operationRateFix=pd.DataFrame({"A": [0.0, 0.0], "B": [25.0, 25.0]}),
         )
     )
     esM.add(
@@ -1124,7 +1138,7 @@ def test_transmission_operation_rate_above_one():
             commodity="electricity",
             hasCapacityVariable=True,
             capacityMax=10.0,
-            operationRateMax=pd.DataFrame({"A_B": [1.5, 1.5], "B_A": [1.5, 1.5]}),
+            operationRateMax=pd.DataFrame({"A_B": [3.0, 3.0], "B_A": [3.0, 3.0]}),
             balanceLimitID="import",
         )
     )
@@ -1204,16 +1218,19 @@ def test_emissions_of_flexible_conversion_are_an_output():
     runInfeasibilityPrechecks(esM)
 
 
-def test_part_load_conversion_uses_part_load_curve():
+@pytest.mark.parametrize("hasGrid", [True, False])
+def test_part_load_conversion_uses_part_load_curve(hasGrid):
     """The heat pump delivers 3 per capacity according to its part-load curve,
-    commodityConversionFactors only hold a placeholder.
+    commodityConversionFactors only hold a placeholder. Without the grid, the
+    electricity input is missing.
     """
     esM = _small_esM(["electricity", "heat"])
-    esM.add(
-        fn.Source(
-            esM=esM, name="Grid", commodity="electricity", hasCapacityVariable=False
+    if hasGrid:
+        esM.add(
+            fn.Source(
+                esM=esM, name="Grid", commodity="electricity", hasCapacityVariable=False
+            )
         )
-    )
     esM.add(
         fn.ConversionPartLoad(
             esM=esM,
@@ -1235,6 +1252,40 @@ def test_part_load_conversion_uses_part_load_curve():
             commodity="heat",
             hasCapacityVariable=False,
             operationRateFix=_profile([2.0, 2.0]),
+        )
+    )
+    assert bool(_problems(esM, "checkCommodityReachability")) != hasGrid
+
+
+def test_flexible_conversion_adds_up_the_entries_of_a_commodity():
+    """Electricity is a regular output (1) and a member of an output group
+    (0.5), so the plant delivers up to 1.5 per capacity.
+    """
+    esM = _small_esM(["gas", "electricity", "heat"])
+    esM.add(fn.Source(esM=esM, name="Gas", commodity="gas", hasCapacityVariable=False))
+    esM.add(
+        fn.Conversion(
+            esM=esM,
+            name="CHP",
+            physicalUnit="GW",
+            commodityConversionFactors={
+                "gas": -1,
+                "electricity": 1,
+                "output": {"electricity": 0.5, "heat": 0.5},
+            },
+            capacityFix=1,
+        )
+    )
+    esM.add(
+        fn.Sink(esM=esM, name="Heat dump", commodity="heat", hasCapacityVariable=False)
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([1.4, 1.4]),
         )
     )
     runInfeasibilityPrechecks(esM)
@@ -1331,6 +1382,134 @@ def test_co_producer_input_is_not_counted_twice():
             )
         )
     runInfeasibilityPrechecks(esM)
+
+
+def test_co_producer_at_several_locations_passes_on_its_input():
+    """The CHP at A and B produces local heat. After the gas sinks, 1 gas per
+    time step is left, which yields 0.4 electricity instead of the 0.8
+    demanded.
+    """
+    locations = ("A", "B")
+    esM = _small_esM(["gas", "electricity", "heat"], locations=locations)
+    esM.add(
+        fn.Source(
+            esM=esM,
+            name="Gas",
+            commodity="gas",
+            hasCapacityVariable=False,
+            operationRateMax=_profile([1.0, 1.0], locations),
+        )
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Gas demand",
+            commodity="gas",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([0.5, 0.5], locations),
+        )
+    )
+    esM.add(
+        fn.Conversion(
+            esM=esM,
+            name="CHP",
+            physicalUnit="GW",
+            commodityConversionFactors={"gas": -1, "electricity": 0.4, "heat": 0.5},
+        )
+    )
+    esM.add(
+        fn.Sink(esM=esM, name="Heat dump", commodity="heat", hasCapacityVariable=False)
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([0.4, 0.4], locations),
+        )
+    )
+    for commodity in ("gas", "electricity"):
+        esM.add(
+            fn.Transmission(
+                esM=esM,
+                name=f"{commodity} line",
+                commodity=commodity,
+                hasCapacityVariable=False,
+            )
+        )
+    assert _problems(esM, "checkJointInputDemandAggregated")
+
+
+def test_conversion_loop_does_not_hide_a_shortage():
+    """The electrolyser and the fuel cell form a loop which does not converge
+    within the iteration limit, which must not hide that the electricity
+    supply of 1 cannot cover the demand of 10.
+    """
+    esM = _small_esM(["electricity", "h2"])
+    esM.add(
+        fn.Source(
+            esM=esM,
+            name="PV",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateMax=_profile([1.0, 1.0]),
+        )
+    )
+    for name, factors in (
+        ("Electrolyser", {"electricity": -1, "h2": 0.9}),
+        ("Fuel cell", {"h2": -1, "electricity": 0.9}),
+    ):
+        esM.add(
+            fn.Conversion(
+                esM=esM,
+                name=name,
+                physicalUnit="GW",
+                commodityConversionFactors=factors,
+            )
+        )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([10.0, 10.0]),
+        )
+    )
+    assert _problems(esM, "checkTimeStepBalance")
+
+
+def test_closed_cycle_without_source_only_warns():
+    """The CO2 which the oxyfuel plant captures feeds the methanation, so the
+    cycle runs without a CO2 source and the model is feasible. The pre-checks
+    cannot assess this and only warn.
+    """
+    esM = _small_esM(["h2", "co2", "ch4", "electricity"])
+    esM.add(fn.Source(esM=esM, name="H2", commodity="h2", hasCapacityVariable=False))
+    for name, factors in (
+        ("Methanation", {"h2": -1.25, "co2": -0.2, "ch4": 1}),
+        ("Oxyfuel plant", {"ch4": -1, "electricity": 0.5, "co2": 0.2}),
+    ):
+        esM.add(
+            fn.Conversion(
+                esM=esM,
+                name=name,
+                physicalUnit="GW",
+                commodityConversionFactors=factors,
+            )
+        )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([1.0, 1.0]),
+        )
+    )
+    with pytest.warns(UserWarning, match=r"conversion cycle\(s\) of \[ch4, co2\]"):
+        runInfeasibilityPrechecks(esM)
 
 
 def _chain_esM(numberOfConversions, supply, factor, demand):

@@ -5,10 +5,10 @@ or unbounded quantities in favour of feasibility. A reported problem therefore
 proves that the model is infeasible, while passing all checks is no guarantee.
 The checks use the full time series and are evaluated separately for each
 investment period; the coupling between investment periods (capacities installed
-over their lifetime, decommissioning of the stock) is not considered. A pooled
-commodity can be moved freely between the locations of a pool, like over
-transmission links with unlimited capacity; outside of its pools FINE does not
-balance it, so it is treated as unlimited there.
+over their lifetime, decommissioning of the stock in later investment periods)
+is not considered. A pooled commodity can be moved freely between the locations
+of a pool, like over transmission links with unlimited capacity; outside of its
+pools FINE does not balance it, so it is treated as unlimited there.
 
 checkCommodityReachability
     Starting from the sources, a commodity becomes available in all locations
@@ -16,13 +16,16 @@ checkCommodityReachability
     where all of its inputs (one input of a flexible conversion) are available.
     Every sink with a demand has to be reachable. The check is structural and
     detects missing components, missing links and supply time series which are
-    zero.
+    zero. A conversion cycle which no source reaches, e.g. a closed CO2 loop
+    with full capture, may run without any input; if the model contains one,
+    the detected problems are only issued as a warning.
 checkBalanceLimits
     The range of the summed contribution of the components of each
     balanceLimitID has to contain the limit. Operation is only enforced by
     operationRateFix (with a capacity variable also by a guaranteed capacity),
-    transmission is bounded by its capacity and all other components are
-    unbounded. Not considered: pathwayBalanceLimit, minimum operation rates.
+    transmission is bounded by its capacity times its largest operation rate
+    (at least 1) and all other components are unbounded. Not considered:
+    pathwayBalanceLimit, minimum operation rates.
 checkJointInputDemandAggregated
     Over the whole time horizon, the demand of all sinks is propagated backwards
     through the conversions and has to be covered by the sources. This detects
@@ -37,11 +40,14 @@ checkTimeStepBalance
     has to cover the total demand. This detects local shortages as well as
     bottlenecks on paths across intermediate locations. Not considered: the
     state of charge of storages and the competition of conversions for inputs.
+    Output which a conversion chain has not reached within the iteration
+    limit is treated as unlimited.
 checkJointInputDemandPerTimeStep
     Like checkJointInputDemandAggregated for every time step, with the discharge
     bound of the storage components added to the supply.
 """
 
+import warnings
 from collections import defaultdict
 from types import SimpleNamespace
 
@@ -174,27 +180,25 @@ def _conversionFactors(comp, ip):
     The vintages which can operate in the investment period are alternatives,
     so a commodity is only an input if every vintage consumes it. The commodity
     groups of a flexible conversion are flattened, of its inputs only one is
-    required; its emissions are outputs. A part-load conversion uses its
-    part-load curve instead of commodityConversionFactors.
+    required; its emissions are outputs. A part-load conversion uses the
+    factors per operation of its part-load curve.
     """
     if hasattr(comp, "discretizedPartLoad"):
         return {
-            c: _reduceFactor(d["xSegments"] * d["ySegments"])
+            c: _reduceFactor(d["ySegments"])
             for c, d in comp.discretizedPartLoad.items()
         }, False
-    emissionFactors = getattr(comp, "processedEmissionFactors", None) or {}
+    emissionFactors = comp.processedEmissionFactors or {}
     vintages, isFlexible = [], False
     for key, factors in comp.preprocessedCommodityConversionFactors.items():
         if key != ip and not (isinstance(key, tuple) and key[1] == ip):
             continue
-        vintage, emitted = {}, defaultdict(float)
+        entries, emitted = defaultdict(list), defaultdict(float)
         for commodity, value in factors.items():
             isFlexible |= isinstance(value, dict)
             group = value if isinstance(value, dict) else {commodity: value}
             for groupCommodity, groupValue in group.items():
-                vintage[groupCommodity] = max(
-                    vintage.get(groupCommodity, -np.inf), _reduceFactor(groupValue)
-                )
+                entries[groupCommodity].append(_reduceFactor(groupValue))
             # FINE emits emissionFactor * |factor| per operation of a group member
             for emission, perCommodity in emissionFactors.items():
                 amounts = [
@@ -204,6 +208,11 @@ def _conversionFactors(comp, ip):
                 ]
                 if amounts:
                     emitted[emission] += max(amounts)
+        # FINE adds up the entries of a commodity, an input group only needs
+        # one of its members
+        vintage = {
+            c: sum(v for v in vs if v > 0) or max(vs) for c, vs in entries.items()
+        }
         for emission, amount in emitted.items():
             vintage[emission] = vintage.get(emission, 0.0) + amount
         vintages.append(vintage)
@@ -337,10 +346,11 @@ class _PeriodData:
     def _addStorage(self, comp):
         """Add the discharge bound; whether the storage was charged is not checked."""
         capacity = _upperCapacity(comp, self.ip)
-        # FINE replaces the dischargeRate bound by a given discharge time series
-        rate = _timeSeries(comp, "DischargeOpRateFix", self.ip)
+        # FINE replaces the dischargeRate bound by a given discharge time series,
+        # a given dischargeOpRateMax always applies
+        rate = _timeSeries(comp, "DischargeOpRateMax", self.ip)
         if rate is None:
-            rate = _timeSeries(comp, "DischargeOpRateMax", self.ip)
+            rate = _timeSeries(comp, "DischargeOpRateFix", self.ip)
         for loc in _eligible(comp):
             if rate is not None and loc in rate.columns:
                 factor = rate[loc].to_numpy(dtype=float)
@@ -420,15 +430,18 @@ class _PeriodData:
                 otherOutputs = {
                     c: f for c, f in producer.outputs.items() if c != commodity
                 }
-                outputTargets = targetsOf(otherOutputs)
-                # an output which cannot be credited to one group could later
-                # request the same input again, so the input is not passed on
-                if len(outputTargets) == len(otherOutputs):
-                    targets = (
-                        producer.outputs[commodity],
-                        targetsOf(producer.inputs),
-                        outputTargets,
-                    )
+                # an output in several groups is credited to each of them, so
+                # that it never requests the same input again
+                outputTargets = [
+                    (k, f)
+                    for c, f in otherOutputs.items()
+                    for k in {self.key(c, loc) for loc in locations}
+                ]
+                targets = (
+                    producer.outputs[commodity],
+                    targetsOf(producer.inputs),
+                    outputTargets,
+                )
             self._producers[key] = (producers, capacity, targets)
         return self._producers[key]
 
@@ -438,7 +451,8 @@ class _PeriodData:
 # ----------------------------------------------------------------------------
 
 
-def _checkCommodityReachability(data):
+def _reachableKeys(data):
+    """Return the (commodity, group of locations) keys which the sources reach."""
     available = set()
     for comp, rate, eligible in data.sources:
         for loc in eligible:
@@ -458,7 +472,41 @@ def _checkCommodityReachability(data):
                     if new:
                         available |= new
                         changed = True
+    return available
 
+
+def _sourcelessCycles(data):
+    """Return the conversion cycles, as sets of (commodity, group of locations)
+    keys, which no source reaches. Such a cycle may run without any input,
+    e.g. a closed CO2 loop with full capture.
+    """
+    edges = {
+        (data.key(i, loc), data.key(o, loc))
+        for conv in data.conversions
+        for loc in conv.eligible
+        for i, fi in conv.factors.items()
+        if fi < 0
+        for o, fo in conv.factors.items()
+        if fo > 0
+    }
+    if not edges:
+        return []
+    keys = sorted({key for edge in edges for key in edge}, key=str)
+    index = {key: i for i, key in enumerate(keys)}
+    rows, columns = zip(*((index[a], index[b]) for a, b in edges))
+    graph = csr_matrix(
+        (np.ones(len(rows)), (rows, columns)), shape=(len(keys), len(keys))
+    )
+    _, labels = connected_components(graph, directed=True, connection="strong")
+    cycles = defaultdict(set)
+    for key, label in zip(keys, labels):
+        cycles[label].add(key)
+    reachable = _reachableKeys(data)
+    return [c for c in cycles.values() if len(c) > 1 and not c & reachable]
+
+
+def _checkCommodityReachability(data):
+    available = _reachableKeys(data)
     return [
         f"The sink '{snk.name}' has a demand for the commodity '{commodity}' in "
         f"location '{loc}', but the commodity can neither be produced nor imported "
@@ -561,12 +609,14 @@ def _checkJointInputDemandPerTimeStep(data):
 
 
 def _isClose(a, b):
-    """Elementwise equivalent of math.isclose with its default relative
-    tolerance only, so that small flows are not mistaken for convergence.
+    """Elementwise equivalent of math.isclose with abs_tol=_TOL, except that a
+    flow which rises from 0 is never close, however small it is.
     """
     with np.errstate(invalid="ignore"):
-        bound = 1e-9 * np.maximum(np.abs(a), np.abs(b))
-        return (a == b) | (np.isfinite(a) & np.isfinite(b) & (np.abs(a - b) <= bound))
+        bound = np.maximum(1e-9 * np.maximum(np.abs(a), np.abs(b)), _TOL)
+        return (a == b) | (
+            (a != 0) & np.isfinite(a) & np.isfinite(b) & (np.abs(a - b) <= bound)
+        )
 
 
 def _maxFlow(supply, demand, members, links):
@@ -689,9 +739,10 @@ def _checkTimeStepBalance(data):
         isIterating &= ~hasConverged
         if not isIterating.any():
             break
-    # the output of time steps which have not converged is unknown
+    # output which a conversion chain has not reached within the iteration
+    # limit is unknown
     for key, value in conversionOutput.items():
-        conversionOutput[key] = np.where(isIterating, np.inf, value)
+        conversionOutput[key] = np.where(isIterating & (value == 0), np.inf, value)
 
     totalLocalSupply = dict(localSupply)
     for key, value in conversionOutput.items():
@@ -761,7 +812,8 @@ def _operationBounds(comp, data):
 def _balanceLimitContribution(comp, data):
     """Return {location: (lower, upper)} of the contribution of a component to
     its balance limit. Sources contribute their operation, sinks the negative
-    operation, transmission at most the capacity of the adjacent links.
+    operation, transmission at most the capacity of the adjacent links times
+    their largest operation rate (at least 1).
     """
     esM = data.esM
     sign = getattr(comp, "sign", None)
@@ -846,7 +898,9 @@ def runInfeasibilityPrechecks(esM):
     """Run the infeasibility pre-checks described in the module docstring.
 
     A ValueError lists every detected problem, prefixed with the name of the
-    check and, for several investment periods, the name of the period.
+    check and, for several investment periods, the name of the period. If the
+    model contains a conversion cycle which no source reaches, the problems
+    are only issued as a warning, because such a cycle may run without input.
 
     :param esM: EnergySystemModel instance
     """
@@ -868,6 +922,22 @@ def runInfeasibilityPrechecks(esM):
             output(
                 f"The infeasibility pre-check '{name}' passed.", esM.verboseLogLevel, 0
             )
+    cycles = {
+        ", ".join(sorted({commodity for commodity, _ in cycle}))
+        for data in periodData
+        for cycle in _sourcelessCycles(data)
+    }
+    if problems and cycles:
+        warnings.warn(
+            "The infeasibility pre-checks detected the following problems:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+            + "\n\nThey are not raised as an error, because no source supplies the "
+            "conversion cycle(s) of "
+            + "; ".join(f"[{cycle}]" for cycle in sorted(cycles))
+            + ". Such a cycle may run without any input, e.g. a closed CO2 loop "
+            "with full capture, which the pre-checks cannot assess."
+        )
+        return
     if problems:
         raise ValueError(
             "The infeasibility pre-checks detected that the model cannot be solved:\n"

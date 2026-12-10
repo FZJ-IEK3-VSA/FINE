@@ -1727,8 +1727,9 @@ class EnergySystemModel:
 
         :param runInfeasibilityPrechecks: states if the model should be checked for setups
             which are provably infeasible before the optimization problem is declared.
-            A detected problem raises a ValueError. The checks are skipped if
-            timeSeriesAggregation is True or a relevanceThreshold is given.
+            A detected problem raises a ValueError, or only a warning if the model
+            contains a conversion cycle which no source reaches. The checks are
+            skipped if timeSeriesAggregation is True or a relevanceThreshold is given.
             |br| * the default value is True
         :type runInfeasibilityPrechecks: boolean
         """
@@ -1967,8 +1968,9 @@ class EnergySystemModel:
 
         :param runInfeasibilityPrechecks: states if the model should be checked for setups
             which are provably infeasible before the optimization problem is declared.
-            A detected problem raises a ValueError. The checks are skipped if
-            timeSeriesAggregation is True or a relevanceThreshold is given.
+            A detected problem raises a ValueError, or only a warning if the model
+            contains a conversion cycle which no source reaches. The checks are
+            skipped if timeSeriesAggregation is True or a relevanceThreshold is given.
             |br| * the default value is True
         :type runInfeasibilityPrechecks: boolean
 

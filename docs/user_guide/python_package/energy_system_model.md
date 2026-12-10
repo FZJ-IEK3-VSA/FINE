@@ -37,14 +37,14 @@ cannot close the gap either.
 | Check | Detects |
 |---|---|
 | `checkCommodityReachability` | A demand at a location which no source, conversion or transmission path can supply at all, e.g. because a component or a transmission link is missing or a supply time series is zero. The check is purely structural; quantities are ignored. |
-| `checkBalanceLimits` | A `balanceLimit` which the components with this `balanceLimitID` cannot meet, e.g. fixed emissions which exceed an emission limit. Operation only counts as enforced if it is fixed by `operationRateFix` and, for components with a capacity variable, by a guaranteed capacity. Transmission contributes at most its capacity. |
+| `checkBalanceLimits` | A `balanceLimit` which the components with this `balanceLimitID` cannot meet, e.g. fixed emissions which exceed an emission limit. Operation only counts as enforced if it is fixed by `operationRateFix` and, for components with a capacity variable, by a guaranteed capacity. Transmission contributes at most its capacity times its largest operation rate (at least 1). |
 | `checkJointInputDemandAggregated` | Over the whole time horizon, the demand of all sinks, traced back through the conversions to their inputs, exceeds what the sources can supply. This catches shortages which only occur because several conversions compete for the same input, e.g. electrolyzers and heat pumps which both consume electricity. |
 | `checkTimeStepBalance` | In a time step, the demand cannot be delivered over the network because the supply (sources, storage discharge and conversion output) or the transmission capacity is too small. This includes bottlenecks on paths across intermediate locations. |
 | `checkJointInputDemandPerTimeStep` | Like `checkJointInputDemandAggregated`, but for every time step, with the storage discharge added to the supply. |
 
 For the demand, only what has to be met in every feasible solution counts. For a sink with a capacity
 variable, `operationRateFix` is scaled by its guaranteed capacity, which is given by `capacityFix` or
-`capacityMin` and, in the first investment period, at least by the existing stock. A component with an
+`capacityMin` and, in the first investment period, at least by the stock which is not decommissioned in it. A component with an
 `isBuilt` binary variable only counts as built where `isBuiltFix` is 1. Pooled commodities are balanced
 over each pool as a whole, like over transmission links with unlimited capacity.
 
@@ -55,12 +55,16 @@ The pre-checks do not consider:
 - the state of charge of storage components over time: in each time step, a storage can discharge up to its
   capacity, and over the whole time horizon storage is ignored, because it only shifts energy in time,
 - the coupling between investment periods: each investment period is checked on its own, so capacities installed
-  in earlier periods and the decommissioning of the stock are not taken into account,
+  in earlier periods and the decommissioning of the stock in later periods are not taken into account,
+- conversion chains longer than 50 conversions in `checkTimeStepBalance`; output which they have not reached
+  is treated as unlimited,
 - `pathwayBalanceLimit`, minimum operation rates and full load hours,
 - the competition of conversions for the same input in `checkTimeStepBalance`, and transmission capacities in the
   two joint input demand checks,
 - the input demand of conversions with flexible inputs (commodity groups) in the quantity-based checks; only
-  `checkCommodityReachability` requires one of their inputs to be available.
+  `checkCommodityReachability` requires one of their inputs to be available,
+- conversion cycles which no source reaches, e.g. a closed CO2 loop with full capture: such a cycle may run without
+  any input, so if the model contains one, the detected problems are only issued as a warning instead of an error.
 
 With time series aggregation (`timeSeriesAggregation=True`), the pre-checks are skipped, because they evaluate the
 full time series and would not describe the aggregated model. They are skipped as well if a `relevanceThreshold` is
