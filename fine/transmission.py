@@ -228,6 +228,31 @@ class Transmission(Component):
                     self._mapL.setdefault(loc1, {}).update({loc2: loc1 + "_" + loc2})
                     self._mapI.update({loc1 + "_" + loc2: loc2 + "_" + loc1})
 
+        # An empty matrix value on an eligible connection is an input error.
+        # Checked before preprocessing, which could turn it into 0 (#925).
+        for parameterName, parameterValue in {
+            "capacityMin": capacityMin,
+            "capacityMax": capacityMax,
+            "capacityFix": capacityFix,
+            "commissioningMin": commissioningMin,
+            "commissioningMax": commissioningMax,
+            "commissioningFix": commissioningFix,
+            "isBuiltFix": isBuiltFix,
+            "interestRate": interestRate,
+            "economicLifetime": economicLifetime,
+            "technicalLifetime": technicalLifetime,
+            "distances": distances,
+            "losses": losses,
+            "investPerCapacity": investPerCapacity,
+            "investIfBuilt": investIfBuilt,
+            "opexPerCapacity": opexPerCapacity,
+            "opexIfBuilt": opexIfBuilt,
+            "opexPerOperation": opexPerOperation,
+        }.items():
+            utils.checkNoEmptyConnectionValues(
+                parameterName, parameterValue, self._mapC, self.locationalEligibility
+            )
+
         # capacity parameter
         preprocessedCapacityMax = utils.preprocess2dimData(
             capacityMax, self._mapC, locationalEligibility=self.locationalEligibility

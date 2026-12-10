@@ -1,3 +1,4 @@
+import pytest
 import fine as fn
 import pandas as pd
 import numpy as np
@@ -174,3 +175,91 @@ def test_initializeTransmission_withSeries():
             opexPerOperation=opexPerOp,
         )
     )
+
+
+_LOCATIONS = ["R1", "R2", "R3"]
+
+
+def _matrix(value, emptyR1R3=False):
+    """Return a location x location matrix with ``value`` off the diagonal.
+
+    With ``emptyR1R3`` the connection between R1 and R3 has no value (NaN).
+    """
+    values = np.full((len(_LOCATIONS), len(_LOCATIONS)), value, dtype=float)
+    np.fill_diagonal(values, 0)
+    frame = pd.DataFrame(values, index=_LOCATIONS, columns=_LOCATIONS)
+    if emptyR1R3:
+        frame.loc["R1", "R3"] = np.nan
+        frame.loc["R3", "R1"] = np.nan
+    return frame
+
+
+def _add_line(**kwargs):
+    esM = fn.EnergySystemModel(
+        locations=set(_LOCATIONS),
+        commodities={"electricity"},
+        numberOfTimeSteps=2,
+        commodityUnitsDict={"electricity": "GW"},
+        hoursPerTimeStep=4380,
+        costUnit="1e9 Euro",
+        lengthUnit="km",
+        verboseLogLevel=2,
+    )
+    esM.add(
+        fn.Transmission(
+            esM=esM,
+            name="Line",
+            commodity="electricity",
+            hasCapacityVariable=True,
+            **kwargs,
+        )
+    )
+    return esM
+
+
+@pytest.mark.parametrize(
+    "parameter, value",
+    [
+        ("distances", 100.0),
+        ("losses", 0.0001),
+        ("capacityMin", 0.1),
+        ("commissioningMax", 10.0),
+        ("investPerCapacity", 1.0),
+        ("opexPerOperation", 0.01),
+        ("interestRate", 0.08),
+        ("economicLifetime", 40.0),
+    ],
+)
+def test_transmission_rejects_empty_value_on_eligible_connection(parameter, value):
+    """An empty matrix value on an eligible connection is an error (#925).
+
+    It used to become 0 (e.g. a free line of length 0) or reach the solver as NaN.
+    """
+    with pytest.raises(ValueError, match=f"The {parameter} matrix .*R1_R3"):
+        _add_line(
+            locationalEligibility=_matrix(1),
+            **{parameter: _matrix(value, emptyR1R3=True)},
+        )
+
+
+def test_transmission_accepts_empty_value_on_connection_that_is_not_eligible():
+    """The entries of regions that are not connected may stay empty."""
+    eligibility = _matrix(1)
+    eligibility.loc["R1", "R3"] = 0
+    eligibility.loc["R3", "R1"] = 0
+
+    esM = _add_line(
+        locationalEligibility=eligibility,
+        distances=_matrix(100.0, emptyR1R3=True),
+    )
+
+    assert "R1_R3" not in esM.getComponent("Line").locationalEligibility.index
+
+
+def test_transmission_rejects_empty_value_in_matrix_per_year():
+    """A cost parameter given per year is checked for each year."""
+    with pytest.raises(ValueError, match="The investPerCapacity matrix for 0 .*R1_R3"):
+        _add_line(
+            locationalEligibility=_matrix(1),
+            investPerCapacity={0: _matrix(1.0, emptyR1R3=True)},
+        )
