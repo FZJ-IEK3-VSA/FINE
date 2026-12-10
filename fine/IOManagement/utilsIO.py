@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -297,6 +299,75 @@ def convertComponentDictToXarrayDict(component_dict, _mapC_dict, locations):
     return xr_dss
 
 
+# Model arguments holding balance limits: a DataFrame, or (balanceLimit only) a dict of
+# DataFrames keyed by investment period. They are stored as one JSON attribute each.
+BALANCE_LIMIT_ATTRIBUTES = ("balanceLimit", "pathwayBalanceLimit")
+
+
+def _frameToJson(frame):
+    return {
+        "index": frame.index.tolist(),
+        "columns": frame.columns.tolist(),
+        "data": frame.astype(object).where(frame.notna(), None).values.tolist(),
+    }
+
+
+def _frameFromJson(payload):
+    frame = pd.DataFrame(
+        payload["data"], index=payload["index"], columns=payload["columns"]
+    )
+    return frame.infer_objects()
+
+
+def encodeBalanceLimit(value):
+    """Encode a balance limit as a netCDF attribute value.
+
+    :param value: ``None``, a DataFrame, or a dict of DataFrames (or ``None``) keyed by
+        investment period name.
+
+    :return: ``"None"``, or a JSON string that :func:`decodeBalanceLimit` reads back.
+    :rtype: str
+    """
+    if value is None:
+        return "None"
+    if isinstance(value, pd.DataFrame):
+        return json.dumps({"frame": _frameToJson(value)})
+    if isinstance(value, dict):
+        return json.dumps(
+            {
+                "perInvestmentPeriod": [
+                    [ip, None if frame is None else _frameToJson(frame)]
+                    for ip, frame in value.items()
+                ]
+            }
+        )
+    raise TypeError(f"Cannot store a balance limit of type {type(value).__name__}.")
+
+
+def decodeBalanceLimit(value):
+    """Read a balance limit written by :func:`encodeBalanceLimit`.
+
+    Files written before this encoding hold balance limits that cannot be read back
+    (#914); they are read as ``None``, as before.
+
+    :param value: the attribute value. Datasets that were not written to a file (e.g. from
+        ``writeEnergySystemModelToDatasets``) still hold the DataFrame or dict itself.
+
+    :return: ``None``, a DataFrame, or a dict of DataFrames keyed by investment period.
+    """
+    if isinstance(value, (pd.DataFrame, dict)):
+        return value
+    if not isinstance(value, str) or not value.startswith("{"):
+        return None
+    payload = json.loads(value)
+    if "frame" in payload:
+        return _frameFromJson(payload["frame"])
+    return {
+        ip: None if frame is None else _frameFromJson(frame)
+        for ip, frame in payload["perInvestmentPeriod"]
+    }
+
+
 def processXarrayAttributes(xarray_dataset):
     """Convert non-serializable data types such as sets, dicts, bools, pandas DataFrames/Series, and NoneType to lists
     or strings when saving, and convert them back to their original formats when setting up the esM instance.
@@ -315,37 +386,22 @@ def processXarrayAttributes(xarray_dataset):
 
     # STEP 1. Loop through each attribute, convert datatypes
     # or append to dot_attrs_dict for conversion in a later step
-    balanceLimit_dict = {}
-    balanceLimit_columns = None
-    balanceLimit_dtypes = {}
-    hasBalanceLimit = False
-    for attr_name, attr_value in _xarray_dataset.attrs.items():
-        if "balanceLimit" in attr_name:
-            if attr_name == "balanceLimit_index":
-                keys_to_delete.append("balanceLimit_index")
-                continue
-            if attr_name == "balanceLimit_columns":
-                balanceLimit_columns = attr_value
-                keys_to_delete.append("balanceLimit_columns")
-            elif attr_name == "balanceLimit_dtypes":
-                balanceLimit_dtypes = attr_value
-                keys_to_delete.append("balanceLimit_dtypes")
-            else:
-                balanceLimit_dict[attr_name.replace("balanceLimit.", "")] = attr_value
-                keys_to_delete.append(attr_name)
-                hasBalanceLimit = True
-
-    if hasBalanceLimit:
-        balanceLimit_df = None
-    else:
-        balanceLimit_df = pd.DataFrame(
-            data=balanceLimit_dict, index=balanceLimit_columns
-        ).T
-        for column, dtype in zip(balanceLimit_df.columns, balanceLimit_dtypes):
-            balanceLimit_df[column] = balanceLimit_df[column].astype(dtype)
+    balanceLimits = {
+        name: decodeBalanceLimit(_xarray_dataset.attrs.get(name))
+        for name in BALANCE_LIMIT_ATTRIBUTES
+    }
+    # Files written before encodeBalanceLimit store a balanceLimit DataFrame row by row
+    # ("balanceLimit.<row>", "balanceLimit_columns", "balanceLimit_dtypes") and a
+    # pathwayBalanceLimit the same way; those attributes are dropped (see
+    # decodeBalanceLimit).
+    for attr_name in _xarray_dataset.attrs:
+        if attr_name.startswith(("balanceLimit.", "balanceLimit_")) or (
+            attr_name.startswith("pathwayBalanceLimit.")
+        ):
+            keys_to_delete.append(attr_name)
 
     for attr_name, attr_value in _xarray_dataset.attrs.items():
-        if "balanceLimit" in attr_name:
+        if attr_name in BALANCE_LIMIT_ATTRIBUTES or attr_name in keys_to_delete:
             continue
         if attr_name in ["locations", "commodities"] and isinstance(attr_value, str):
             xarray_dataset.attrs[attr_name] = set([attr_value])
@@ -368,9 +424,12 @@ def processXarrayAttributes(xarray_dataset):
             else:
                 xarray_dataset.attrs[attr_name] = set(attr_value)
 
-        # sometimes ints are converted to numpy numbers while saving, but these should strictly be ints
-        elif isinstance(attr_value, np.number):
+        # netCDF returns numbers as numpy scalars. Convert them to Python numbers, keeping
+        # floats as floats (e.g. hoursPerTimeStep=0.25).
+        elif isinstance(attr_value, np.integer):
             xarray_dataset.attrs[attr_name] = int(attr_value)
+        elif isinstance(attr_value, np.floating):
+            xarray_dataset.attrs[attr_name] = float(attr_value)
 
         # convert string values
         elif isinstance(attr_value, str):
@@ -416,7 +475,7 @@ def processXarrayAttributes(xarray_dataset):
     for key in keys_to_delete:
         xarray_dataset.attrs.pop(key)
 
-    xarray_dataset.attrs["balanceLimit"] = balanceLimit_df
+    xarray_dataset.attrs.update(balanceLimits)
 
     return xarray_dataset
 
@@ -440,6 +499,10 @@ def addTimeSeriesVariableToDict(
 
     :return: component_dict
     """
+    if "time" not in comp_var_xr.dims:
+        # The writer squeezes dimensions of length 1, so in a model with one time step
+        # "time" is only a scalar coordinate. Restore it as a dimension.
+        comp_var_xr = comp_var_xr.expand_dims("time")
     if len(comp_var_xr.space.dims) == 0:
         df = comp_var_xr.to_series()
     elif drop_component:
@@ -532,7 +595,12 @@ def add2dVariableToDict(
 
 
 def add1dVariableToDict(
-    component_dict, comp_var_xr, component, variable, drop_component=True
+    component_dict,
+    comp_var_xr,
+    component,
+    variable,
+    drop_component=True,
+    locations=None,
 ):
     """Convert the 1d variable data to required format and add it to component_dict.
 
@@ -548,16 +616,35 @@ def add1dVariableToDict(
     :param variable: The variable name
     :type variable: string
 
+    :param locations: locations of the model. Needed for a single-location model whose
+        value has lost its ``space`` coordinate (see below).
+        |br| * the default value is None
+    :type locations: set of strings
+
     :return: component_dict
     """
     if len(comp_var_xr.dims) == 0:
-        # We check for the dimensionality again because single node models will have scalars here.
-        series = pd.Series([comp_var_xr.item()], index=[comp_var_xr.space.item()])
+        # Single-location models store the values as scalars, with the location as a scalar
+        # "space" coordinate. xarray drops that coordinate when the component's dataset holds
+        # a variable with other "space" values (the x/y columns of a part-load curve), so
+        # the value then belongs to the model's only location.
+        if "space" in comp_var_xr.coords:
+            location = comp_var_xr.space.item()
+        elif locations is not None and len(locations) == 1:
+            location = next(iter(locations))
+        else:
+            raise ValueError(
+                f"Cannot tell the location of '{variable}' of '{component}': the value "
+                "has no 'space' coordinate."
+            )
+        series = pd.Series([comp_var_xr.item()], index=[location])
     elif drop_component:
         series = comp_var_xr.drop("component").to_dataframe().unstack(level=0)
         series.index = series.index.droplevel(level=0)
     else:
-        series = comp_var_xr.to_dataframe().unstack(level=0)
+        # Drop scalar coordinates (e.g. "time" in a model with one time step), which
+        # to_dataframe would add as columns.
+        series = comp_var_xr.reset_coords(drop=True).to_dataframe().unstack(level=0)
         series.index = series.index.droplevel(level=0)
 
     class_name = component.split("; ")[0]

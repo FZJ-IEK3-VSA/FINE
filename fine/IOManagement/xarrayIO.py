@@ -243,8 +243,17 @@ def writeDatasetsToNetCDF(
             )  # Copying to avoid errors due to change of size during iteration
 
             for attr_name, attr_value in _xarray_dataset.attrs.items():
+                # balance limits are stored as one JSON attribute each
+                if (
+                    group == "Parameters"
+                    and attr_name in utilsIO.BALANCE_LIMIT_ATTRIBUTES
+                ):
+                    xarray_dataset.attrs[attr_name] = utilsIO.encodeBalanceLimit(
+                        attr_value
+                    )
+
                 # if the attribute is set, convert into sorted list
-                if isinstance(attr_value, set):
+                elif isinstance(attr_value, set):
                     xarray_dataset.attrs[attr_name] = sorted(
                         xarray_dataset.attrs[attr_name]
                     )
@@ -274,13 +283,6 @@ def writeDatasetsToNetCDF(
                         xarray_dataset.attrs.update(
                             {f"{attr_name}.{idx}": row.to_numpy().astype(str)}
                         )
-                        if attr_name == "balanceLimit":
-                            xarray_dataset.attrs.update(
-                                {f"{attr_name}_columns": _df.columns.tolist()}
-                            )
-                            xarray_dataset.attrs.update(
-                                {f"{attr_name}_dtypes": _df.dtypes.astype(str).tolist()}
-                            )
 
                     # Delete the original attribute
                     del xarray_dataset.attrs[attr_name]
@@ -460,6 +462,7 @@ def convertDatasetsToEnergySystemModel(datasets):
                             component,
                             variable,
                             drop_component=False,
+                            locations=esm_dict["locations"],
                         )
 
                     # STEP 4 (iv). Set 0d data
