@@ -56,8 +56,9 @@ The pre-checks do not consider:
   capacity, and over the whole time horizon storage is ignored, because it only shifts energy in time,
 - the coupling between investment periods: each investment period is checked on its own, so capacities installed
   in earlier periods and the decommissioning of the stock in later periods are not taken into account,
-- conversion chains longer than 50 conversions in `checkTimeStepBalance`; output which they have not reached
-  is treated as unlimited,
+- in `checkTimeStepBalance`, the conversion output in time steps in which it has not converged within 50
+  iterations: output which no conversion chain has reached is treated as unlimited, and all output if the model
+  contains a conversion cycle which gains energy, e.g. a heat pump feeding a turbine,
 - `pathwayBalanceLimit`, minimum operation rates and full load hours,
 - the competition of conversions for the same input in `checkTimeStepBalance`, and transmission capacities in the
   two joint input demand checks,

@@ -1257,6 +1257,50 @@ def test_part_load_conversion_uses_part_load_curve(hasGrid):
     assert bool(_problems(esM, "checkCommodityReachability")) != hasGrid
 
 
+def test_conversion_cycle_which_gains_energy_is_no_false_positive():
+    """A heat pump (3 heat per electricity) and a turbine (0.5 electricity per
+    heat) form a cycle which gains energy, so without capacity limits the model
+    can supply any heat demand. The conversion output keeps increasing and does
+    not converge within the iteration limit, so it has to count as unlimited.
+    """
+    esM = _small_esM(["electricity", "heat"])
+    esM.add(
+        fn.Source(
+            esM=esM,
+            name="Grid",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateMax=_profile([1.0, 1.0]),
+        )
+    )
+    esM.add(
+        fn.Conversion(
+            esM=esM,
+            name="Heat pump",
+            physicalUnit="GW",
+            commodityConversionFactors={"electricity": -1, "heat": 3},
+        )
+    )
+    esM.add(
+        fn.Conversion(
+            esM=esM,
+            name="Turbine",
+            physicalUnit="GW",
+            commodityConversionFactors={"heat": -1, "electricity": 0.5},
+        )
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="heat",
+            hasCapacityVariable=False,
+            operationRateFix=_profile([1e7, 1e7]),
+        )
+    )
+    assert _problems(esM, "checkTimeStepBalance") == []
+
+
 def test_flexible_conversion_adds_up_the_entries_of_a_commodity():
     """Electricity is a regular output (1) and a member of an output group
     (0.5), so the plant delivers up to 1.5 per capacity.

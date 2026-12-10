@@ -40,8 +40,10 @@ checkTimeStepBalance
     has to cover the total demand. This detects local shortages as well as
     bottlenecks on paths across intermediate locations. Not considered: the
     state of charge of storages and the competition of conversions for inputs.
-    Output which a conversion chain has not reached within the iteration
-    limit is treated as unlimited.
+    In a time step in which the conversion output has not converged within
+    the iteration limit, output which no conversion chain has reached is
+    treated as unlimited, and all output if the model contains a conversion
+    cycle which gains energy.
 checkJointInputDemandPerTimeStep
     Like checkJointInputDemandAggregated for every time step, with the discharge
     bound of the storage components added to the supply.
@@ -475,6 +477,41 @@ def _reachableKeys(data):
     return available
 
 
+def _hasGainingCycle(data):
+    """Return whether the conversions form a cycle which gains energy, i.e.
+    whose product of output factor per input factor exceeds 1, e.g. a heat
+    pump feeding a turbine. Without capacity limits, the output of such a
+    cycle can grow without bound.
+
+    The cycle is found as a negative cycle with the Bellman-Ford algorithm,
+    with -log(output factor / input factor) as the weight of each edge from
+    an input to an output.
+    """
+    weights = {}
+    for conv in data.conversions:
+        for loc in conv.eligible:
+            for i, fi in conv.inputs.items():
+                for o, fo in conv.outputs.items():
+                    edge = (data.key(i, loc), data.key(o, loc))
+                    weight = -np.log(fo / fi)
+                    weights[edge] = min(weights.get(edge, np.inf), weight)
+    if not weights:
+        return False
+    keys = sorted({key for edge in weights for key in edge}, key=str)
+    index = {key: i for i, key in enumerate(keys)}
+    start = np.array([index[a] for a, _ in weights])
+    end = np.array([index[b] for _, b in weights])
+    weight = np.array(list(weights.values()))
+    # distances from a virtual node with an edge of weight 0 to every key
+    distance = np.zeros(len(keys))
+    for _ in range(len(keys)):
+        candidate = distance[start] + weight
+        if not (candidate < distance[end] - _TOL).any():
+            return False
+        np.minimum.at(distance, end, candidate)
+    return bool((distance[start] + weight < distance[end] - _TOL).any())
+
+
 def _sourcelessCycles(data):
     """Return the conversion cycles, as sets of (commodity, group of locations)
     keys, which no source reaches. Such a cycle may run without any input,
@@ -739,10 +776,14 @@ def _checkTimeStepBalance(data):
         isIterating &= ~hasConverged
         if not isIterating.any():
             break
-    # output which a conversion chain has not reached within the iteration
-    # limit is unknown
+    # Where the output has not converged within the iteration limit, output
+    # which no conversion chain has reached is unknown. In a model with a
+    # conversion cycle which gains energy, the output can grow without bound,
+    # so all output of these time steps is unknown.
+    hasGainingCycle = isIterating.any() and _hasGainingCycle(data)
     for key, value in conversionOutput.items():
-        conversionOutput[key] = np.where(isIterating & (value == 0), np.inf, value)
+        isUnknown = isIterating if hasGainingCycle else isIterating & (value == 0)
+        conversionOutput[key] = np.where(isUnknown, np.inf, value)
 
     totalLocalSupply = dict(localSupply)
     for key, value in conversionOutput.items():
