@@ -29,6 +29,35 @@ def reconstruct_full_timeseries(esM, timeseries, ip):
     return full_df
 
 
+def _componentInitArguments(componentClass):
+    """Return the arguments that a component class's constructor accepts.
+
+    Subclasses such as ``ConversionDynamic`` pass the arguments they inherit (e.g.
+    ``investPerCapacity`` of ``Conversion``) on to their parent class through ``**kwargs``,
+    so their own signature does not list them. The parent classes are therefore followed
+    for as long as a constructor takes ``**kwargs``. The ``Component`` base class is never
+    included: the component classes set its arguments (e.g. ``dimension``) themselves.
+
+    :param componentClass: a component class, e.g. ``fn.ConversionDynamic``.
+
+    :return: argument names, the class's own first, each once.
+    :rtype: list
+    """
+    arguments = []
+    for cls in componentClass.__mro__:
+        if cls is fn.component.Component:
+            break
+        if "__init__" not in vars(cls):
+            continue
+        spec = inspect.getfullargspec(cls.__init__)
+        for argument in spec.args:
+            if argument not in arguments:
+                arguments.append(argument)
+        if spec.varkw is None:
+            break
+    return arguments
+
+
 def exportToDict(esM, useTSAvalues=False):
     """Write the input arguments of EnergySysteModel and its Components input to a dictionary.
 
@@ -60,8 +89,7 @@ def exportToDict(esM, useTSAvalues=False):
             # Get class
             class_ = getattr(fn, classname)
             # Get input arguments of the class
-            inputkwargs = inspect.getfullargspec(class_.__init__)
-            prop_list = inputkwargs.args
+            prop_list = _componentInitArguments(class_)
 
             # Get component data
             component = componentModel.componentsDict[componentname]
