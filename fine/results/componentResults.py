@@ -572,15 +572,15 @@ class ComponentResultsMixin:
             unitApp,
         )
 
-    def getOptimalValues(self, name="all", ip=0):
+    def getOptimalValues(self, name="all", ip=None):
         """Return optimal values of the components.
 
         :param name: name of the variable whose optimal values should be returned, e.g.
             'capacityVariablesOptimum', 'isBuiltVariablesOptimum',
             'operationVariablesOptimum', 'commissioningVariablesOptimum' or
             'decommissioningVariablesOptimum'; subclasses add their own (see
-            :meth:`_exportOptimumVarMap`). For 'all' or any other input, all variables
-            are returned.
+            :meth:`_exportOptimumVarMap`). For 'all', all variables are returned.
+            |br| * the default value is 'all'
         :type name: string
 
         The returned frames carry named axes: the index is ``component`` and ``location``
@@ -589,16 +589,24 @@ class ComponentResultsMixin:
         unnamed (e.g. ``reset_index()`` producing ``level_0``/``level_1`` columns) has to
         be adapted.
 
-        :param ip: investment period name.
-            |br| * the default value is 0
-        :type ip: int
+        :param ip: name of the investment period, e.g. 2020 for a model with
+            startYear=2020.
+            |br| * the default value is None, which selects the first investment period
+        :type ip: int or None
 
         :returns: for a single variable ``{"values", "timeDependent", "dimension"}``; for
             all variables a dict of those, keyed by variable name. A variable the model did
             not produce results for (e.g. the maintenance variable of a model without
             maintenance) is left out.
         :rtype: dict
+
+        :raises ValueError: if ``name`` is neither 'all' nor the name of a variable with
+            results in this investment period.
         """
+        if ip is None:
+            # Investment periods are named by year (startYear + i * interval), so the
+            # first one is not necessarily 0.
+            ip = min(self._rawResults, default=None)
         results_ip = self._requireRawResults(ip)
         entries = {
             optName: {
@@ -609,9 +617,20 @@ class ComponentResultsMixin:
             for rawKey, optName, timeDependent, dimension in self._exportOptimumVarMap()
             if rawKey in results_ip
         }
+        if name == "all":
+            return entries
         if name in entries:
             return entries[name]
-        return entries
+        knownNames = [optName for _, optName, _, _ in self._exportOptimumVarMap()]
+        if name in knownNames:
+            raise ValueError(
+                f"'{type(self).__name__}' has no results for '{name}' in investment "
+                f"period {ip}. Variables with results: {list(entries)}."
+            )
+        raise ValueError(
+            f"Unknown variable name '{name}' for '{type(self).__name__}'. Pass 'all' or "
+            f"one of {knownNames}."
+        )
 
     # ------------------------------------------------------------------
     # Results-dict accessors used by the xarray/netCDF export. They read the raw results
