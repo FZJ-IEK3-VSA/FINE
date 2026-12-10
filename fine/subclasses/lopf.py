@@ -53,6 +53,7 @@ class LinearOptimalPowerFlow(Transmission):
         pathwayBalanceLimitID=None,
         pwlcfParameters=None,
         linkedQuantityID=None,
+        componentLimitID=None,
     ):
         """Create a LinearOptimalPowerFlow class instance.
         The LinearOptimalPowerFlow component specific input arguments are described below. The Transmission
@@ -105,6 +106,7 @@ class LinearOptimalPowerFlow(Transmission):
             pathwayBalanceLimitID=pathwayBalanceLimitID,
             pwlcfParameters=pwlcfParameters,
             linkedQuantityID=linkedQuantityID,
+            componentLimitID=componentLimitID,
         )
 
         self.modelingClass = LOPFModel

@@ -27,7 +27,6 @@ def test_export_to_dict_minimal(minimal_test_esM):
                 "componentLimitEligibility",
                 "componentLimitEligibility2dim",
                 "componentLimit",
-                "componentLimitGrouping",
                 "pooledCommodities",
             ),
             (
@@ -49,7 +48,6 @@ def test_export_to_dict_minimal(minimal_test_esM):
                 minimal_test_esM.componentLimitEligibility,
                 minimal_test_esM.componentLimitEligibility2dim,
                 minimal_test_esM.componentLimit,
-                minimal_test_esM.componentLimitGrouping,
                 minimal_test_esM.pooledCommodities,
             ),
         )
@@ -165,7 +163,6 @@ def test_export_to_dict_singlenode(single_node_test_esM):
                 "componentLimitEligibility",
                 "componentLimitEligibility2dim",
                 "componentLimit",
-                "componentLimitGrouping",
                 "pooledCommodities",
             ),
             (
@@ -187,7 +184,6 @@ def test_export_to_dict_singlenode(single_node_test_esM):
                 single_node_test_esM.componentLimitEligibility,
                 single_node_test_esM.componentLimitEligibility2dim,
                 single_node_test_esM.componentLimit,
-                single_node_test_esM.componentLimitGrouping,
                 single_node_test_esM.pooledCommodities,
             ),
         )
@@ -253,7 +249,6 @@ def test_export_to_dict_multinode(multi_node_test_esM_init):
                 "componentLimitEligibility",
                 "componentLimitEligibility2dim",
                 "componentLimit",
-                "componentLimitGrouping",
                 "pooledCommodities",
             ),
             (
@@ -275,7 +270,6 @@ def test_export_to_dict_multinode(multi_node_test_esM_init):
                 multi_node_test_esM_init.componentLimitEligibility,
                 multi_node_test_esM_init.componentLimitEligibility2dim,
                 multi_node_test_esM_init.componentLimit,
-                multi_node_test_esM_init.componentLimitGrouping,
                 multi_node_test_esM_init.pooledCommodities,
             ),
         )

@@ -863,13 +863,6 @@ class ConversionPartLoadModel(ConversionModel):
             for discretStep in range(compDict[compName].nSegments + 1)
         ]
 
-    def getCommodityBalanceContribution(self, pyM, commod, loc, ip, p, t):
-        """Get contribution to a commodity balance."""
-        return sum(
-            var * coef
-            for var, coef in self.commodityBalanceTerms(pyM, commod, loc, ip, p, t)
-        )
-
     def carriesCommodity(self, compName, commodity):
         """Return whether a part-load component converts a commodity."""
         return commodity in self.componentsDict[compName].discretizedPartLoad

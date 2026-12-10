@@ -13,22 +13,6 @@ import pandas as pd
 import pyomo.environ as pyomo
 
 
-def conversionFactorValue(commodCommodityConversionFactors, loc, p, t):
-    """Get one commodity conversion factor at a location and time step.
-
-    A processed conversion factor is a number, a pd.Series per location, a
-    pd.DataFrame indexed by (period, time step) with one column per location,
-    or a nested mapping per location and (period, time step).
-    """
-    if isinstance(commodCommodityConversionFactors, int | float):
-        return commodCommodityConversionFactors
-    if isinstance(commodCommodityConversionFactors, pd.Series):
-        return commodCommodityConversionFactors.loc[loc]
-    if isinstance(commodCommodityConversionFactors, pd.DataFrame):
-        return float(commodCommodityConversionFactors.at[(p, t), loc])
-    return commodCommodityConversionFactors[loc][p, t]
-
-
 class Conversion(Component):
     """A Conversion component converts commodities into each other."""
 
@@ -1639,6 +1623,15 @@ class ConversionModel(ComponentModel):
         opCommisVar = getattr(pyM, "op_commis_" + abbrvName)
         opVarDict = getattr(pyM, "operationVarDict_" + abbrvName)
 
+        def getFactor(commodCommodityConversionFactors, loc, p, t):
+            if isinstance(commodCommodityConversionFactors, int | float):
+                return commodCommodityConversionFactors
+            if isinstance(commodCommodityConversionFactors, pd.Series):
+                return commodCommodityConversionFactors.loc[loc]
+            if isinstance(commodCommodityConversionFactors, pd.DataFrame):
+                return float(commodCommodityConversionFactors.at[(p, t), loc])
+            return commodCommodityConversionFactors[loc][p, t]
+
         def selected(compName):
             return compNames is None or compName in compNames
 
@@ -1649,7 +1642,7 @@ class ConversionModel(ComponentModel):
         terms += [
             (
                 opVar[loc, compName, ip, p, t],
-                conversionFactorValue(
+                getFactor(
                     compDict[compName].processedCommodityConversionFactors[ip][commod],
                     loc,
                     p,
@@ -1669,7 +1662,7 @@ class ConversionModel(ComponentModel):
         terms += [
             (
                 opVarFlex[loc, compName, ip, group, commod, p, t],
-                conversionFactorValue(
+                getFactor(
                     compDict[compName].processedCommodityConversionFactors[ip][group][
                         commod
                     ],
@@ -1694,9 +1687,7 @@ class ConversionModel(ComponentModel):
                     terms.append(
                         (
                             opCommisVar[loc, compName, _commis, ip, p, t],
-                            conversionFactorValue(
-                                commodConv[(_commis, ip)][commod], loc, p, t
-                            ),
+                            getFactor(commodConv[(_commis, ip)][commod], loc, p, t),
                         )
                     )
         # 3. emissions from flexible conversion components
@@ -1712,7 +1703,7 @@ class ConversionModel(ComponentModel):
                 opVarFlex[loc, compName, ip, group, commodity, p, t],
                 compDict[compName].emissionFactors[commod][commodity]
                 * abs(
-                    conversionFactorValue(
+                    getFactor(
                         compDict[compName].processedCommodityConversionFactors[ip][
                             group
                         ][commodity],
