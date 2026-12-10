@@ -822,11 +822,16 @@ class EnergySystemModel:
             return attr[0]
         return attr
 
-    def getOptimizationSummary(self, modelingClass, ip=0, outputLevel=0):
+    def getOptimizationSummary(self, modelingClass, ip=None, outputLevel=0):
         """Return the optimization summary (design variables, aggregated operation variables, and objective contributions) of a modeling class.
 
         :param modelingClass: name of the modeling class from which the optimization summary should be obtained
         :type modelingClass: string
+
+        :param ip: name of the investment period, e.g. 2020 for a model with
+            startYear=2020.
+            |br| * the default value is None, which selects the first investment period
+        :type ip: int or None
 
         :param outputLevel: states the level of detail of the output summary:
 
@@ -840,6 +845,8 @@ class EnergySystemModel:
         :returns: the optimization summary of the requested modeling class
         :rtype: pandas DataFrame
         """
+        if ip is None:
+            ip = self.investmentPeriodNames[0]
         if ip not in self.investmentPeriodNames:
             raise ValueError(
                 f"No optimization summary exists for passed ip {ip}. "

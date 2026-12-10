@@ -260,7 +260,7 @@ def plotOperation(
     esM,
     compName,
     loc,
-    ip=0,
+    ip=None,
     locTrans=None,
     tMin=0,
     tMax=-1,
@@ -290,9 +290,9 @@ def plotOperation(
 
     **Default arguments:**
 
-    :param ip: investment period
-        |br| * the default value is 0
-    :type ip: int
+    :param ip: name of the investment period, e.g. 2020 for a model with startYear=2020.
+        |br| * the default value is None, which selects the first investment period
+    :type ip: int or None
 
     :param locTrans: second location, required when Transmission components are plotted
         |br| * the default value is None
@@ -374,7 +374,7 @@ def plotOperationColorMap(
     esM,
     compName,
     loc,
-    ip=0,
+    ip=None,
     locTrans=None,
     nbPeriods=365,
     nbTimeStepsPerPeriod=24,
@@ -416,8 +416,9 @@ def plotOperationColorMap(
 
     **Default arguments:**
 
-    :param ip: investment period of transformation path analysis.
-    :type ip: int
+    :param ip: name of the investment period, e.g. 2020 for a model with startYear=2020.
+        |br| * the default value is None, which selects the first investment period
+    :type ip: int or None
 
     :param locTrans: second location, required when Transmission components are plotted
         |br| * the default value is None
@@ -715,7 +716,7 @@ def plotTransmission(
     transmissionShapeFileName,
     loc0,
     loc1,
-    ip=0,
+    ip=None,
     crs="EPSG:3035",
     variableName="capacityVariablesOptimum",
     color="k",
@@ -752,9 +753,9 @@ def plotTransmission(
 
     **Default arguments:**
 
-    :param ip: investment periods
-        |br| * the default value is 0
-    :type ip: int
+    :param ip: name of the investment period, e.g. 2020 for a model with startYear=2020.
+        |br| * the default value is None, which selects the first investment period
+    :type ip: int or None
 
     :param crs: coordinate reference system
         |br| * the default value is 'EPSG:3035'
@@ -875,7 +876,7 @@ def plotLocationalColorMap(
     compName,
     locationsShapeFileName,
     indexColumn,
-    ip=0,
+    ip=None,
     perArea=True,
     areaFactor=1e3,
     crs="EPSG:3035",
@@ -910,9 +911,9 @@ def plotLocationalColorMap(
 
     **Default arguments:**
 
-    :param ip: investment period
-        |br| * the default value is 0
-    :type ip: int
+    :param ip: name of the investment period, e.g. 2020 for a model with startYear=2020.
+        |br| * the default value is None, which selects the first investment period
+    :type ip: int or None
 
     :param perArea: indicates if the capacity should be given per area
         |br| * the default value is False
