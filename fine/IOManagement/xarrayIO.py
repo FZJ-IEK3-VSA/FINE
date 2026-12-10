@@ -623,9 +623,12 @@ def convertDatasetsToEnergySystemModel(datasets):
 
                 # optimize() stores None for an optimum variable without values (e.g.
                 # isBuilt without binary variables); the export skips those, so restore
-                # them as None.
+                # them as None. A variable that optimize() leaves out when the Pyomo model
+                # does not declare it (e.g. maintenance without maintenance windows) stays
+                # out, as in the optimized model.
                 for rawKey, _, _, _ in exportMap:
-                    rawResultsDict[ipInt].setdefault(rawKey, None)
+                    if rawKey not in componentModel._conditionalOptimumRawKeys:
+                        rawResultsDict[ipInt].setdefault(rawKey, None)
 
             componentModel._rawResults = rawResultsDict
             componentModel._rawResults1dim = rawResults1dimDict

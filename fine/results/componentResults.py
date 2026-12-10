@@ -122,6 +122,12 @@ class ComponentResultsMixin:
     commissioningVariablesOptimum = OptimumView()
     decommissioningVariablesOptimum = OptimumView()
 
+    # Raw results keys of _exportOptimumVarMap that optimize() stores only if the Pyomo model
+    # declares the variable. For every other key it stores a frame or None. The netCDF reader
+    # restores a key missing from the file as None only if it is not listed here, so a loaded
+    # model reports the same variables as the optimized one.
+    _conditionalOptimumRawKeys = frozenset()
+
     def __init__(self):
         """Initialize the result state; empty until the model is solved."""
         super().__init__()

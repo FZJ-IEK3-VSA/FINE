@@ -112,6 +112,8 @@ class ConversionDynamicModel(ConversionModel):
     """
 
     maintenanceActiveVariablesOptimum = OptimumView()
+    # Declared only for components with scheduled maintenance windows.
+    _conditionalOptimumRawKeys = frozenset({"maintenanceActive"})
 
     def __init__(self):
         super().__init__()
