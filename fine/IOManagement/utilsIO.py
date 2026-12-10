@@ -1,4 +1,5 @@
 import json
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -9,186 +10,194 @@ from fine.IOManagement.standardIO import getShadowPrices
 
 
 # A netCDF attribute cannot hold a DataFrame, so an EnergySystemModel argument
-# that is one is written as a string attribute per index entry plus the column
-# names, the column dtypes and the index. On read it is rebuilt from exactly
-# those parts. The names of the attributes written that way are listed in this
-# attribute, so the read side does not have to know them in advance.
-DATAFRAME_ATTRIBUTE_REGISTRY = "_dataframeAttributes"
+# that is a DataFrame, or a dict of DataFrames keyed by investment period (as
+# balanceLimit can be), is written as one JSON string attribute. The names of
+# the attributes written that way are listed in this attribute, so the read side
+# does not have to know them in advance.
+TABLE_ATTRIBUTE_REGISTRY = "_tableAttributes"
 
-# fallback registry for files written before DATAFRAME_ATTRIBUTE_REGISTRY existed
-DATAFRAME_ESM_ATTRIBUTES = ("balanceLimit",)
+# Files written before the JSON encoding store balanceLimit and
+# pathwayBalanceLimit one row per attribute ("balanceLimit.<row>",
+# "balanceLimit_columns", "balanceLimit_dtypes"). Those limits cannot be read
+# back (#914): their attributes are dropped and the limit is read as None.
+_LEGACY_TABLE_ATTRIBUTE_PREFIXES = (
+    "balanceLimit.",
+    "balanceLimit_",
+    "pathwayBalanceLimit.",
+)
 
-# separator between the levels of a MultiIndex entry in an attribute name.
-# componentLimitEligibility2dim is indexed by (locFrom, locTo) connections.
-_INDEX_LEVEL_SEPARATOR = " -> "
 
-# values a None or a NaN turns into once the row is stringified for netCDF
-_MISSING_VALUE_STRINGS = ("None", "nan", "NaN", "NaT", "<NA>", "")
+def isTableAttribute(value):
+    """Tell whether an esM attribute is written as a JSON table attribute.
 
+    :param value: value of the attribute
 
-def _asList(value):
-    """Read a netCDF attribute back as a list.
-
-    netCDF collapses a one-element array attribute to a scalar on read, so a
-    one-column DataFrame would come back as a bare string. Wrap such a value
-    instead of letting ``list()`` split it into characters.
-
-    :param value: attribute value as read from the file
-    :type value: string, numpy array or list
-
-    :return: the value as a list
-    :rtype: list
+    :return: True for a DataFrame, and for a non-empty dict whose values are
+        DataFrames or None, with at least one DataFrame
+    :rtype: bool
     """
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [] if value == "" else [value]
-    return list(value)
+    if isinstance(value, pd.DataFrame):
+        return True
+    if isinstance(value, dict) and value:
+        frames = [frame for frame in value.values() if frame is not None]
+        return bool(frames) and all(isinstance(f, pd.DataFrame) for f in frames)
+    return False
 
 
-def encodeDataFrameAttributeIndex(index):
-    """Encode the index of a DataFrame esM attribute as a list of strings.
-
-    :param index: index of the DataFrame
-    :type index: pd.Index or pd.MultiIndex
-
-    :return: one string per index entry, in the order of the index
-    :rtype: list of strings
-    """
-    if isinstance(index, pd.MultiIndex):
-        return [
-            _INDEX_LEVEL_SEPARATOR.join(str(level) for level in entry)
-            for entry in index
-        ]
-    return [str(entry) for entry in index]
+def _jsonDefault(value):
+    """Convert the values ``json`` cannot write: numpy scalars and timestamps."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (pd.Timestamp, pd.Timedelta)):
+        return str(value)
+    raise TypeError(f"Cannot write a value of type {type(value).__name__} to JSON.")
 
 
-def decodeDataFrameAttributeIndex(encodedIndex, nlevels):
-    """Rebuild the index of a DataFrame esM attribute from its encoded form.
+def _indexToJson(index):
+    """Encode a (Multi)Index; a MultiIndex entry becomes a list of its levels."""
+    return {
+        "values": index.tolist(),
+        "names": list(index.names),
+        "dtype": str(index.dtype) if index.nlevels == 1 else None,
+    }
 
-    :param encodedIndex: index entries as written by encodeDataFrameAttributeIndex
-    :type encodedIndex: list of strings
 
-    :param nlevels: number of index levels, 1 for a flat index
-    :type nlevels: int
-
-    :return: the rebuilt index
-    :rtype: pd.Index or pd.MultiIndex
-    """
-    if nlevels > 1:
+def _indexFromJson(payload):
+    """Rebuild an index written by :func:`_indexToJson`."""
+    names = payload["names"]
+    if len(names) > 1:
         return pd.MultiIndex.from_tuples(
-            [tuple(entry.split(_INDEX_LEVEL_SEPARATOR)) for entry in encodedIndex]
+            [tuple(entry) for entry in payload["values"]], names=names
         )
-    return pd.Index(list(encodedIndex))
+    index = pd.Index(payload["values"], name=names[0])
+    if payload["dtype"] is not None and str(index.dtype) != payload["dtype"]:
+        index = index.astype(payload["dtype"])
+    return index
 
 
-def addDataFrameAttributeToXarray(xarray_dataset, attr_name, dataframe):
-    """Write one DataFrame esM attribute into the attributes of an xarray dataset.
+def _frameToJson(frame):
+    """Encode a DataFrame with its index, columns and column dtypes."""
+    return {
+        "index": _indexToJson(frame.index),
+        "columns": _indexToJson(frame.columns),
+        "dtypes": frame.dtypes.astype(str).tolist(),
+        # a missing value is written as null, whatever its type
+        "data": frame.astype(object).where(frame.notna(), None).values.tolist(),
+    }
 
-    The DataFrame is split into one attribute per index entry, holding that row as
-    an array of strings, plus the column names, the column dtypes and the encoded
-    index. The original attribute is removed.
+
+def _frameFromJson(payload):
+    """Rebuild a DataFrame written by :func:`_frameToJson`.
+
+    JSON keeps each cell's number, bool, string or null. The column dtypes are
+    set from the written ones: inferring them would e.g. turn an object column
+    holding only numbers into int64.
+    """
+    dtypes = payload["dtypes"]
+    # positional column labels, so that duplicate column names cannot clash
+    frame = pd.DataFrame(
+        payload["data"],
+        index=_indexFromJson(payload["index"]),
+        columns=range(len(dtypes)),
+        dtype=object,
+    )
+    frame = frame.astype(dict(enumerate(dtypes)))
+    frame.columns = _indexFromJson(payload["columns"])
+    return frame
+
+
+def encodeTableAttribute(value):
+    """Encode a table esM attribute as a JSON string.
+
+    :param value: a DataFrame, or a dict of DataFrames (or None) keyed by
+        investment period
+    :type value: pd.DataFrame or dict
+
+    :return: JSON string that :func:`decodeTableAttribute` reads back
+    :rtype: string
+    """
+    if isinstance(value, pd.DataFrame):
+        payload = {"frame": _frameToJson(value)}
+    else:
+        # a list of pairs, not a JSON object, keeps the key types (e.g. int years)
+        payload = {
+            "perInvestmentPeriod": [
+                [ip, None if frame is None else _frameToJson(frame)]
+                for ip, frame in value.items()
+            ]
+        }
+    return json.dumps(payload, default=_jsonDefault)
+
+
+def decodeTableAttribute(value):
+    """Read a table esM attribute written by :func:`encodeTableAttribute`.
+
+    :param value: the attribute value. Datasets that were not written to a file
+        (e.g. from writeEnergySystemModelToDatasets) still hold the DataFrame or
+        dict itself, which is returned unchanged.
+
+    :return: a DataFrame, or a dict of DataFrames (or None) keyed by investment period
+    """
+    if not isinstance(value, str):
+        return value
+    payload = json.loads(value)
+    if "frame" in payload:
+        return _frameFromJson(payload["frame"])
+    return {
+        ip: None if frame is None else _frameFromJson(frame)
+        for ip, frame in payload["perInvestmentPeriod"]
+    }
+
+
+def addTableAttributeToXarray(xarray_dataset, attr_name, value):
+    """Replace a table esM attribute of an xarray dataset by its JSON encoding.
 
     :param xarray_dataset: dataset whose attributes are written to
     :type xarray_dataset: xr.Dataset
 
-    :param attr_name: name of the esM attribute, e.g. "balanceLimit"
+    :param attr_name: name of the esM attribute, e.g. "componentLimit"
     :type attr_name: string
 
-    :param dataframe: value of the attribute
-    :type dataframe: pd.DataFrame
+    :param value: value of the attribute, see :func:`isTableAttribute`
+    :type value: pd.DataFrame or dict
     """
-    # keep the column order: it is written out explicitly, and a DataFrame that
-    # comes back with its columns reordered does not compare equal to the original
-    _df = dataframe
-    encodedIndex = encodeDataFrameAttributeIndex(_df.index)
-    for encodedEntry, (_, row) in zip(encodedIndex, _df.iterrows()):
-        xarray_dataset.attrs[f"{attr_name}.{encodedEntry}"] = row.to_numpy().astype(str)
-    xarray_dataset.attrs[f"{attr_name}_columns"] = _df.columns.tolist()
-    xarray_dataset.attrs[f"{attr_name}_dtypes"] = _df.dtypes.astype(str).tolist()
-    # an empty list is not a valid netCDF attribute, so an empty DataFrame is
-    # written as an empty string and read back as an empty DataFrame
-    xarray_dataset.attrs[f"{attr_name}_index"] = encodedIndex or ""
-    xarray_dataset.attrs[f"{attr_name}_index_nlevels"] = _df.index.nlevels
-    registry = list(xarray_dataset.attrs.get(DATAFRAME_ATTRIBUTE_REGISTRY, []))
-    xarray_dataset.attrs[DATAFRAME_ATTRIBUTE_REGISTRY] = sorted(
-        set(registry) | {attr_name}
-    )
-    del xarray_dataset.attrs[attr_name]
+    xarray_dataset.attrs[attr_name] = encodeTableAttribute(value)
+    registry = xarray_dataset.attrs.get(TABLE_ATTRIBUTE_REGISTRY, [])
+    # netCDF reads a one-element list attribute back as a bare string
+    registry = [registry] if isinstance(registry, str) else list(registry)
+    xarray_dataset.attrs[TABLE_ATTRIBUTE_REGISTRY] = sorted(set(registry) | {attr_name})
 
 
-def extractDataFrameAttributesFromXarray(attrs):
-    """Rebuild every DataFrame esM attribute from the attributes of an xarray dataset.
+def extractTableAttributesFromXarray(attrs):
+    """Read every table esM attribute back from the attributes of an xarray dataset.
 
-    This is the inverse of :func:`addDataFrameAttributeToXarray`. Which attributes
-    to rebuild is read from the registry attribute the write side leaves behind, so
-    that a new DataFrame argument on EnergySystemModel needs no change here.
+    This is the inverse of :func:`addTableAttributeToXarray`. Which attributes to
+    read is taken from the registry attribute the write side leaves behind, so a
+    new DataFrame argument on EnergySystemModel needs no change here.
 
     :param attrs: attributes of the read dataset
     :type attrs: dict
 
-    :return: the rebuilt DataFrames per attribute name, and the attribute keys
-        that were consumed and have to be dropped
+    :return: the table attributes per name, and the attribute keys that were
+        consumed and have to be dropped
     :rtype: tuple of a dict and a list of strings
     """
-    dataframes = {}
-    consumedKeys = [DATAFRAME_ATTRIBUTE_REGISTRY]
-    if DATAFRAME_ATTRIBUTE_REGISTRY in attrs:
-        attributeNames = _asList(attrs[DATAFRAME_ATTRIBUTE_REGISTRY])
-    else:
-        attributeNames = DATAFRAME_ESM_ATTRIBUTES
-    for attr_name in attributeNames:
-        columnsKey = f"{attr_name}_columns"
-        if columnsKey not in attrs:
-            continue
+    registry = attrs.get(TABLE_ATTRIBUTE_REGISTRY, [])
+    attributeNames = [registry] if isinstance(registry, str) else list(registry)
+    tables = {name: decodeTableAttribute(attrs[name]) for name in attributeNames}
+    consumedKeys = [TABLE_ATTRIBUTE_REGISTRY, *attributeNames]
 
-        columns = _asList(attrs[columnsKey])
-        dtypes = _asList(attrs.get(f"{attr_name}_dtypes"))
-        nlevels = int(attrs.get(f"{attr_name}_index_nlevels", 1))
-        rowPrefix = f"{attr_name}."
-
-        # older files carry no _index attribute; fall back to the row keys
-        if f"{attr_name}_index" in attrs:
-            encodedIndex = _asList(attrs[f"{attr_name}_index"])
-        else:
-            encodedIndex = sorted(
-                key[len(rowPrefix) :] for key in attrs if key.startswith(rowPrefix)
-            )
-
-        consumedKeys.extend(
-            [
-                columnsKey,
-                f"{attr_name}_dtypes",
-                f"{attr_name}_index",
-                f"{attr_name}_index_nlevels",
-            ]
+    legacyKeys = [
+        key for key in attrs if key.startswith(_LEGACY_TABLE_ATTRIBUTE_PREFIXES)
+    ]
+    if legacyKeys:
+        warnings.warn(
+            "The file stores balanceLimit or pathwayBalanceLimit in a format that "
+            "cannot be read back (#914). They are read as None.",
+            stacklevel=2,
         )
-        consumedKeys.extend(rowPrefix + entry for entry in encodedIndex)
-
-        data = [_asList(attrs[rowPrefix + entry]) for entry in encodedIndex]
-        df = pd.DataFrame(
-            data=data,
-            index=decodeDataFrameAttributeIndex(encodedIndex, nlevels),
-            columns=columns,
-        )
-        for column, dtype in zip(df.columns, dtypes):
-            if dtype == "bool":
-                # astype(bool) on a string is True for every non-empty string,
-                # so "False" would come back as True
-                df[column] = df[column] == "True"
-            elif dtype == "object":
-                # a None or a NaN became a string on the way out; turn it back,
-                # otherwise "None" would read as a set value. The column is
-                # cast to object first: pandas 3 reads strings into its "str"
-                # dtype, which would store the None as NaN.
-                column_values = df[column].astype(object)
-                df[column] = column_values.where(
-                    ~column_values.isin(_MISSING_VALUE_STRINGS), None
-                )
-            else:
-                df[column] = df[column].astype(dtype)
-        dataframes[attr_name] = df
-    return dataframes, consumedKeys
+        consumedKeys.extend(legacyKeys)
+    return tables, consumedKeys
 
 
 def getFromDict(dataDict, mapList):
@@ -482,77 +491,6 @@ def convertComponentDictToXarrayDict(component_dict, _mapC_dict, locations):
     return xr_dss
 
 
-# Model arguments holding balance limits: a DataFrame, or (balanceLimit only) a dict of
-# DataFrames keyed by investment period. They are stored as one JSON attribute each.
-BALANCE_LIMIT_ATTRIBUTES = ("balanceLimit", "pathwayBalanceLimit")
-
-
-def _frameToJson(frame):
-    return {
-        "index": frame.index.tolist(),
-        "columns": frame.columns.tolist(),
-        "data": frame.astype(object).where(frame.notna(), None).values.tolist(),
-    }
-
-
-def _frameFromJson(payload):
-    frame = pd.DataFrame(
-        payload["data"], index=payload["index"], columns=payload["columns"]
-    )
-    return frame.infer_objects()
-
-
-def encodeBalanceLimit(value):
-    """Encode a balance limit as a netCDF attribute value.
-
-    :param value: ``None``, a DataFrame, or a dict of DataFrames (or ``None``) keyed by
-        investment period name.
-
-    :return: ``"None"``, or a JSON string that :func:`decodeBalanceLimit` reads back.
-    :rtype: str
-    """
-    if value is None:
-        return "None"
-    if isinstance(value, pd.DataFrame):
-        return json.dumps({"frame": _frameToJson(value)})
-    if isinstance(value, dict):
-        return json.dumps(
-            {
-                "perInvestmentPeriod": [
-                    [ip, None if frame is None else _frameToJson(frame)]
-                    for ip, frame in value.items()
-                ]
-            }
-        )
-    raise TypeError(f"Cannot store a balance limit of type {type(value).__name__}.")
-
-
-def decodeBalanceLimit(value):
-    """Read a balance limit written by :func:`encodeBalanceLimit`.
-
-    Files written before this encoding store a balanceLimit DataFrame row by row;
-    :func:`extractDataFrameAttributesFromXarray` rebuilds it, and this function returns
-    ``None`` for it. A pathwayBalanceLimit of such a file cannot be read back (#914) and
-    is read as ``None``, as before.
-
-    :param value: the attribute value. Datasets that were not written to a file (e.g. from
-        ``writeEnergySystemModelToDatasets``) still hold the DataFrame or dict itself.
-
-    :return: ``None``, a DataFrame, or a dict of DataFrames keyed by investment period.
-    """
-    if isinstance(value, (pd.DataFrame, dict)):
-        return value
-    if not isinstance(value, str) or not value.startswith("{"):
-        return None
-    payload = json.loads(value)
-    if "frame" in payload:
-        return _frameFromJson(payload["frame"])
-    return {
-        ip: None if frame is None else _frameFromJson(frame)
-        for ip, frame in payload["perInvestmentPeriod"]
-    }
-
-
 def processXarrayAttributes(xarray_dataset):
     """Convert non-serializable data types such as sets, dicts, bools, pandas DataFrames/Series, and NoneType to lists
     or strings when saving, and convert them back to their original formats when setting up the esM instance.
@@ -569,36 +507,16 @@ def processXarrayAttributes(xarray_dataset):
     dot_attrs_dict = PowerDict()
     keys_to_delete = []
 
-    # STEP 1. Rebuild the DataFrame attributes, which were written as one string
-    # attribute per index entry, and take their parts out of the way
-    dataframe_attrs, dataframe_keys = extractDataFrameAttributesFromXarray(
-        _xarray_dataset.attrs
-    )
-    keys_to_delete.extend(dataframe_keys)
-    consumed_keys = set(dataframe_keys)
+    # STEP 1. Rebuild the table attributes, which were written as JSON strings,
+    # and take them out of the way
+    table_attrs, table_keys = extractTableAttributesFromXarray(_xarray_dataset.attrs)
+    keys_to_delete.extend(table_keys)
+    consumed_keys = set(table_keys)
 
     # STEP 2. Loop through the remaining attributes and convert datatypes,
     # or append to dot_attrs_dict for conversion in a later step
-    # Balance limits are stored as one JSON attribute each (encodeBalanceLimit).
-    # Files written before that store a balanceLimit DataFrame row by row, with its
-    # column names and dtypes, which STEP 1 has rebuilt; a pathwayBalanceLimit was
-    # written as a Series row by row, which cannot be read back, and is dropped.
-    balanceLimits = {
-        name: decodeBalanceLimit(_xarray_dataset.attrs.get(name))
-        for name in BALANCE_LIMIT_ATTRIBUTES
-    }
-    for name in BALANCE_LIMIT_ATTRIBUTES:
-        if balanceLimits[name] is None and name in dataframe_attrs:
-            balanceLimits[name] = dataframe_attrs.pop(name)
-    for attr_name in _xarray_dataset.attrs:
-        if attr_name.startswith(("balanceLimit.", "balanceLimit_")) or (
-            attr_name.startswith("pathwayBalanceLimit.")
-        ):
-            keys_to_delete.append(attr_name)
-    skipped_keys = consumed_keys | set(keys_to_delete) | set(BALANCE_LIMIT_ATTRIBUTES)
-
     for attr_name, attr_value in _xarray_dataset.attrs.items():
-        if attr_name in skipped_keys:
+        if attr_name in consumed_keys:
             continue
         if attr_name in ["locations", "commodities"] and isinstance(attr_value, str):
             xarray_dataset.attrs[attr_name] = set([attr_value])
@@ -672,8 +590,7 @@ def processXarrayAttributes(xarray_dataset):
     for key in keys_to_delete:
         xarray_dataset.attrs.pop(key, None)
 
-    xarray_dataset.attrs.update(dataframe_attrs)
-    xarray_dataset.attrs.update(balanceLimits)
+    xarray_dataset.attrs.update(table_attrs)
 
     return xarray_dataset
 

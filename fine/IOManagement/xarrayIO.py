@@ -247,13 +247,12 @@ def writeDatasetsToNetCDF(
             )  # Copying to avoid errors due to change of size during iteration
 
             for attr_name, attr_value in _xarray_dataset.attrs.items():
-                # balance limits are stored as one JSON attribute each
-                if (
-                    group == "Parameters"
-                    and attr_name in utilsIO.BALANCE_LIMIT_ATTRIBUTES
-                ):
-                    xarray_dataset.attrs[attr_name] = utilsIO.encodeBalanceLimit(
-                        attr_value
+                # a DataFrame, or a dict of DataFrames keyed by investment
+                # period, is written as one JSON attribute. This comes before
+                # the dict case, which would flatten the DataFrames to strings.
+                if utilsIO.isTableAttribute(attr_value):
+                    utilsIO.addTableAttributeToXarray(
+                        xarray_dataset, attr_name, attr_value
                     )
 
                 # if the attribute is set, convert into sorted list
@@ -277,13 +276,6 @@ def writeDatasetsToNetCDF(
 
                     # Delete the original attribute
                     del xarray_dataset.attrs[attr_name]
-
-                # if the attribute is pandas df, add a new attribute corresponding
-                # to each row by converting the column into a numpy array.
-                elif isinstance(attr_value, pd.DataFrame):
-                    utilsIO.addDataFrameAttributeToXarray(
-                        xarray_dataset, attr_name, attr_value
-                    )
 
                 # if the attribute is bool, add a corresponding string
                 elif isinstance(attr_value, bool):
