@@ -695,6 +695,7 @@ def sequentialStochasticOptimization(
     optimizeSettings=None,
     stockCommissioningThreshold=1e-5,
     keepWindowResults=True,
+    onWindowSolved=None,
 ):
     """Optimize a transformation pathway as a sequence of multi-stage stochastic programs.
 
@@ -812,11 +813,30 @@ def sequentialStochasticOptimization(
         |br| * the default value is True
     :type keepWindowResults: boolean
 
+    :param onWindowSolved: function called once for every window, stochastic or
+        deterministic, right after its solve and after its implemented decisions have been
+        taken from it, as ``onWindowSolved(window)`` with the window's
+        :class:`WindowResult`. Its ``results`` are set at that point also with
+        ``keepWindowResults=False``, so the solved models can be read or saved before they
+        are dropped (they are dropped when the next window is built, or at the end of the
+        run); a reference kept by the function keeps them in memory. It is called for a
+        window whose solve ended with a feasible but not proven optimal solution as well
+        (see the window's ``terminationCondition``), but not for a window whose solve
+        raised an error, which stops the run. Its return value is ignored, and an error
+        raised in it stops the run.
+        |br| * the default value is None
+    :type onWindowSolved: callable or None
+
     :return: the windows and the implemented pathway
     :rtype: SequentialStochasticResults instance
     """
     utils.isStrictlyPositiveInt(windowLength)
     utils.isPositiveNumber(stockCommissioningThreshold)
+    if onWindowSolved is not None and not callable(onWindowSolved):
+        raise TypeError(
+            "onWindowSolved must be a function taking the WindowResult of a window, got "
+            f"{type(onWindowSolved).__name__}."
+        )
     if endOfHorizon not in _END_OF_HORIZON_OPTIONS:
         raise ValueError(
             f"endOfHorizon must be one of {list(_END_OF_HORIZON_OPTIONS)}, got "
@@ -964,6 +984,8 @@ def sequentialStochasticOptimization(
         # equal in all scenarios, so any of them carries the first-stage decisions
         handOverModel = next(iter(results.scenarioModels.values()))
         handOverYears = list(implementedYears)
+        if onWindowSolved is not None:
+            onWindowSolved(windows[-1])
 
     if not keepWindowResults:
         windows[-1].results = None

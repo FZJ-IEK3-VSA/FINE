@@ -499,6 +499,72 @@ def test_without_kept_results_only_the_decisions_remain():
     )
 
 
+@pytest.mark.parametrize("keepWindowResults", [False, True])
+def test_onWindowSolved_sees_every_window_with_its_solved_models(keepWindowResults):
+    seen = []
+
+    def onWindowSolved(window):
+        model = next(iter(window.results.scenarioModels.values()))
+        summary = model.getOptimizationSummary(
+            "SourceSinkModel", ip=window.implementedYears[0]
+        )
+        seen.append(
+            {
+                "window": window,
+                "scenarios": sorted(window.results.scenarioModels),
+                "hasPyM": model.pyM is not None,
+                "windCapacity": summary.loc[("Wind", "capacity")].sum().sum(),
+                "earlierResultsKept": [
+                    earlier.results is not None for earlier in seen_windows()
+                ],
+            }
+        )
+
+    def seen_windows():
+        return [entry["window"] for entry in seen]
+
+    results = _run(
+        pathwayEsM(7),
+        endOfHorizon="deterministic",
+        keepWindowResults=keepWindowResults,
+        onWindowSolved=onWindowSolved,
+    )
+    # once per window, in order, the deterministic last window included
+    assert [entry["window"] for entry in seen] == results.windows
+    assert results.windows[-1].deterministic
+    assert all(entry["hasPyM"] for entry in seen)
+    assert [entry["scenarios"] for entry in seen[:-1]] == [["calm", "windy"]] * (
+        len(seen) - 1
+    )
+    assert all(entry["windCapacity"] > 0 for entry in seen)
+    # memory behaviour unchanged: without kept results, the models of a window are
+    # dropped when the next window is built, i.e. before its callback, and at the end
+    for entry in seen:
+        assert all(kept == keepWindowResults for kept in entry["earlierResultsKept"])
+    assert all(
+        (window.results is not None) == keepWindowResults for window in results.windows
+    )
+
+
+def test_an_error_in_onWindowSolved_stops_the_run():
+    calls = []
+
+    def onWindowSolved(window):
+        calls.append(window.startYear)
+        raise RuntimeError("cannot save")
+
+    with pytest.raises(RuntimeError, match="cannot save"):
+        _run(lastYear=2023, onWindowSolved=onWindowSolved)
+    assert calls == [2020]
+
+
+def test_onWindowSolved_must_be_callable():
+    builder = RecordingTreeBuilder()
+    with pytest.raises(TypeError, match="onWindowSolved"):
+        _run(builder=builder, lastYear=2023, onWindowSolved="save")
+    assert builder.calls == []
+
+
 # ------------------------------------------------------------------ evaluation
 
 
