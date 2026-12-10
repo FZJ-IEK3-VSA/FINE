@@ -1116,6 +1116,33 @@ def test_shadow_price_with_multiple_ip(perfectForesight_test_esM):
     assert list(sp.coords["ip"].values) == esM.investmentPeriodNames
 
 
+@pytest.mark.parametrize("groupPrefix", [None, "run1"])
+def test_shadow_prices_survive_writing_to_netcdf(
+    perfectForesight_test_esM, tmp_path, groupPrefix
+):
+    """Shadow prices written to a netCDF file are read back unchanged (#922)."""
+    esM = perfectForesight_test_esM
+    esM.optimize(solver=ImplementedSolvers.STANDARD_SOLVER.value)
+    path = str(tmp_path / "shadow_prices.nc")
+
+    xrIO.writeEnergySystemModelToNetCDF(
+        esM,
+        outputFilePath=path,
+        overwriteExisting=True,
+        groupPrefix=groupPrefix,
+        includeShadowPrices=True,
+    )
+
+    expected = xrIO.writeEnergySystemModelToDatasets(esM, includeShadowPrices=True)[
+        "ShadowPrices"
+    ]
+    actual = xrIO.readNetCDFToDatasets(path, groupPrefix=groupPrefix)["ShadowPrices"]
+    xr.testing.assert_allclose(actual, expected)
+    assert actual.attrs == expected.attrs
+    # the model is still read from the file; the shadow prices are not part of it
+    xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix=groupPrefix)
+
+
 def _esM_with_component_limit():
     """Build a small two-region esM that uses every componentLimit argument."""
     locations = {"R1", "R2"}
