@@ -35,7 +35,7 @@ dependencies:
   - ruff <=0.13.1
   # Documentation
   - mkdocs >=1.6,<=1.6.1
-  - mkdocs-material >=9.5,<=9.8.0
+  - mkdocs-material >=9.5,<=9.8.2
   - mkdocstrings >=0.25,<=1.0.8
   - mkdocstrings-python >=1.10,<=2.0.11
   - mkdocs-jupyter >=0.25,<=0.27.0
