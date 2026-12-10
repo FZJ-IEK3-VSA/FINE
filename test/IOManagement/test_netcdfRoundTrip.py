@@ -162,6 +162,7 @@ def _single_time_step_lopf_esM():
 
 
 def _round_trip(esM, tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     path = str(tmp_path / "round_trip.nc")
     xrIO.writeEnergySystemModelToNetCDF(
         esM, outputFilePath=path, overwriteExisting=True
@@ -327,3 +328,59 @@ def test_balance_limits_survive_the_round_trip(tmp_path):
     assert isinstance(loaded.balanceLimit, dict)
     assert set(loaded.balanceLimit) == {2020, 2025}
     assert loaded.pathwayBalanceLimit.loc["CO2 budget", "lowerBound"] == True  # noqa: E712
+
+
+def _optimized_minimal_esM(minimal_test_esM):
+    esM = minimal_test_esM
+    esM.optimize(
+        timeSeriesAggregation=False,
+        solver=ImplementedSolvers.STANDARD_SOLVER.value,
+    )
+    return esM
+
+
+def test_objective_value_survives_the_round_trip(minimal_test_esM, tmp_path):
+    esM = _optimized_minimal_esM(minimal_test_esM)
+
+    loaded = _round_trip(esM, tmp_path)
+
+    assert loaded.objectiveValue == esM.objectiveValue
+
+
+def test_a_model_read_from_netcdf_is_written_back_with_its_results(
+    minimal_test_esM, tmp_path
+):
+    """Writing a model read from netCDF writes its results and objective value again."""
+    esM = _optimized_minimal_esM(minimal_test_esM)
+    first = _round_trip(esM, tmp_path / "first")
+
+    second = _round_trip(first, tmp_path / "second")
+
+    assert second.objectiveValue == esM.objectiveValue
+    assert_nested_xarray_dict_matches(
+        xrIO.convertOptimizationOutputToDatasets(second)["Results"],
+        xrIO.convertOptimizationOutputToDatasets(esM)["Results"],
+    )
+
+
+def test_results_without_objective_value_are_written(minimal_test_esM):
+    """A file written before the objective value was stored restores results without it.
+
+    Such a model is still written with its results, but without the objective value.
+    """
+    esM = _optimized_minimal_esM(minimal_test_esM)
+    datasets = xrIO.writeEnergySystemModelToDatasets(esM)
+    del datasets["Optimization"]
+
+    loaded = xrIO.convertDatasetsToEnergySystemModel(datasets)
+    assert loaded.objectiveValue is None
+
+    written = xrIO.writeEnergySystemModelToDatasets(loaded)
+    assert "Results" in written
+    assert "Optimization" not in written
+
+
+def test_a_model_without_results_is_written_without_results(minimal_test_esM):
+    written = xrIO.writeEnergySystemModelToDatasets(minimal_test_esM)
+
+    assert set(written) == {"Input", "Parameters"}

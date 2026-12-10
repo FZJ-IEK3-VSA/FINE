@@ -103,6 +103,33 @@ def convertPerformanceSummaryToDatasets(esM):  # noqa D103
     return {"PerformanceSummary": summary_xr}
 
 
+def _hasResults(esM):
+    """Return whether the esM holds optimization results.
+
+    Results exist after ``esM.optimize()`` and after reading a netCDF file with results.
+    ``esM.objectiveValue`` is no indicator: files written before the objective value was
+    stored restore results without it.
+    """
+    return any(mdl._rawResults for mdl in esM.componentModelingDict.values())
+
+
+def convertObjectiveValueToDatasets(esM):
+    """Store the objective value of the esM as attribute of an otherwise empty dataset.
+
+    :param esM: EnergySystemModel instance in which the model is held
+    :type esM: EnergySystemModel instance
+
+    :return: ``{"Optimization": dataset}``, or an empty dict if the esM has no objective
+        value.
+    :rtype: dict
+    """
+    if esM.objectiveValue is None:
+        return {}
+    optimization_xr = xr.Dataset()
+    optimization_xr.attrs = {"objectiveValue": float(esM.objectiveValue)}
+    return {"Optimization": optimization_xr}
+
+
 def convertOptimizationOutputToDatasets(esM, optSumOutputLevel=None):
     """Take esM instance output and convert it into an xarray dataset.
 
@@ -240,7 +267,7 @@ def writeDatasetsToNetCDF(
             pass
 
     for group in datasets.keys():
-        if group in ("Parameters", "PerformanceSummary"):
+        if group in ("Parameters", "PerformanceSummary", "Optimization"):
             xarray_dataset = datasets[group]
             _xarray_dataset = (
                 xarray_dataset.copy()
@@ -329,7 +356,8 @@ def writeDatasetsToNetCDF(
                                 # Use mode='a' to append datasets to existing file. Variables will be overwritten.
                                 mode=mode,
                                 # Use zlib variable compression to reduce filesize with little performance loss
-                                # for our use-case. Complevel 9 for best compression.
+                                # for our use-case (level 9 more than doubles the write time
+                                # for little gain, see #120).
                                 encoding={
                                     var: {"zlib": True, "complevel": 5}
                                     for var in list(
@@ -352,7 +380,8 @@ def writeDatasetsToNetCDF(
                             # Use mode='a' to append datasets to existing file. Variables will be overwritten.
                             mode=mode,
                             # Use zlib variable compression to reduce filesize with little performance loss
-                            # for our use-case. Complevel 9 for best compression.
+                            # for our use-case (level 9 more than doubles the write time
+                            # for little gain, see #120).
                             encoding={
                                 var: {"zlib": True, "complevel": 5}
                                 for var in list(
@@ -646,6 +675,11 @@ def convertDatasetsToEnergySystemModel(datasets):
             else:
                 componentModel.optSummary = optSum
 
+    # Files written before the objective value was stored have no "Optimization" group;
+    # their esM keeps objectiveValue = None.
+    if "Optimization" in datasets:
+        esM.objectiveValue = float(datasets["Optimization"].attrs["objectiveValue"])
+
     return esM
 
 
@@ -660,9 +694,10 @@ def writeEnergySystemModelToNetCDF(
 ):
     """Write energySystemModel (input and if exists, output) to netCDF file.
 
-    Results are written only if ``esM.objectiveValue`` is set, i.e. the esM was optimized in
-    this session. An esM read from a netCDF file keeps ``objectiveValue = None``, so only its
-    input is written; use :func:`convertOptimizationOutputToDatasets` to export its results.
+    Results are written if the esM has any, i.e. after ``esM.optimize()`` or after reading
+    a netCDF file with results. The objective value is written with them if it is set; an
+    esM read from a file written by an older FINE version has results but no objective
+    value.
 
     :param esM: EnergySystemModel instance in which the model is held
     :type esM: EnergySystemModel instance
@@ -709,8 +744,9 @@ def writeEnergySystemModelToNetCDF(
 
     xr_dss_input = convertOptimizationInputToDatasets(esM)
     writeDatasetsToNetCDF(xr_dss_input, outputFilePath, groupPrefix=groupPrefix)
-    if esM.objectiveValue is not None:  # model was optimized
+    if _hasResults(esM):
         xr_dss_output = convertOptimizationOutputToDatasets(esM)
+        xr_dss_output.update(convertObjectiveValueToDatasets(esM))
         if "performanceSummary" in vars(esM):
             xr_dss_performance = convertPerformanceSummaryToDatasets(esM)
             xr_dss_output["PerformanceSummary"] = xr_dss_performance[
@@ -734,9 +770,10 @@ def writeEnergySystemModelToDatasets(
 ):
     """Convert esM instance (input and output) into a xarray dataset.
 
-    Results are written only if ``esM.objectiveValue`` is set, i.e. the esM was optimized in
-    this session. An esM read from a netCDF file keeps ``objectiveValue = None``, so only its
-    input is written; use :func:`convertOptimizationOutputToDatasets` to export its results.
+    Results are written if the esM has any, i.e. after ``esM.optimize()`` or after reading
+    a netCDF file with results. The objective value is written with them if it is set; an
+    esM read from a file written by an older FINE version has results but no objective
+    value.
 
     :param esM: EnergySystemModel instance in which the optimized model is held
     :type esM: EnergySystemModel instance
@@ -753,7 +790,7 @@ def writeEnergySystemModelToDatasets(
         dataset format
     :rtype: xr.DataSet
     """
-    if esM.objectiveValue is not None:  # model was optimized
+    if _hasResults(esM):
         xr_dss_output = convertOptimizationOutputToDatasets(esM)
         xr_dss_input = convertOptimizationInputToDatasets(esM)
 
@@ -761,6 +798,7 @@ def writeEnergySystemModelToDatasets(
             "Results": xr_dss_output["Results"],
             "Input": xr_dss_input["Input"],
             "Parameters": xr_dss_input["Parameters"],
+            **convertObjectiveValueToDatasets(esM),
         }
         if "performanceSummary" in vars(esM):
             xr_dss_performance = convertPerformanceSummaryToDatasets(esM)
@@ -848,6 +886,9 @@ def readNetCDFToDatasets(filePath="my_esm.nc", groupPrefix=None, lazy_load=False
             xr_dss["PerformanceSummary"] = xr.load_dataset(
                 filePath, group="PerformanceSummary"
             )
+        # read the objective value (missing in files written by older FINE versions)
+        if "Optimization" in group_keys:
+            xr_dss["Optimization"] = xr.load_dataset(filePath, group="Optimization")
     else:
         xr_dss = {}
         # read input from netcdf
@@ -884,6 +925,11 @@ def readNetCDFToDatasets(filePath="my_esm.nc", groupPrefix=None, lazy_load=False
         if "PerformanceSummary" in group_keys:
             xr_dss["PerformanceSummary"] = xr.load_dataset(
                 filePath, group=f"{groupPrefix}/PerformanceSummary"
+            )
+        # read the objective value (missing in files written by older FINE versions)
+        if "Optimization" in group_keys:
+            xr_dss["Optimization"] = xr.load_dataset(
+                filePath, group=f"{groupPrefix}/Optimization"
             )
 
     # read shadow prices from netcdf (if exists), as the DataArray that
