@@ -12,6 +12,7 @@ from pandas.testing import assert_frame_equal, assert_series_equal
 from fine.utils import ImplementedSolvers
 import fine as fn
 import fine.IOManagement.xarrayIO as xrIO
+from fine.IOManagement import utilsIO
 from fine.IOManagement.dictIO import exportToDict
 import xarray as xr
 
@@ -1266,3 +1267,112 @@ def test_balanceLimit_netcdf_roundtrip(tmp_path):
 
     assert esm_from_netcdf.balanceLimit is not None
     assert_frame_equal(esm_original.balanceLimit, esm_from_netcdf.balanceLimit)
+
+
+def test_balanceLimit_per_investment_period_netcdf_roundtrip(tmp_path):
+    """A balanceLimit per investment period and a pathwayBalanceLimit survive the round trip.
+
+    The dict of DataFrames used to be written as "key : value" strings and lost.
+    """
+    test_esM = str(tmp_path / "test_esM.nc")
+    locations = {"R1", "R2"}
+    esm_original = fn.EnergySystemModel(
+        locations=locations,
+        commodities={"electricity", "CO2"},
+        commodityUnitsDict={"electricity": "kW", "CO2": "t/h"},
+        numberOfTimeSteps=2,
+        hoursPerTimeStep=4380,
+        numberOfInvestmentPeriods=2,
+        investmentPeriodInterval=5,
+        startYear=2020,
+        verboseLogLevel=2,
+        balanceLimit={
+            2020: pd.DataFrame(
+                index=["CO2 limit"],
+                columns=["R1", "Total", "lowerBound"],
+                data=[[-500.0, -800.0, 0]],
+            ),
+            2025: pd.DataFrame(
+                index=["CO2 limit"],
+                columns=["R2", "lowerBound"],
+                data=[[-300.0, 0]],
+            ),
+        },
+        pathwayBalanceLimit=pd.DataFrame(
+            index=["CO2 budget"],
+            columns=["R1", "lowerBound"],
+            data=[[-1000.0, True]],
+        ),
+    )
+    esm_original.add(
+        fn.Source(
+            esM=esm_original,
+            name="Emissions",
+            commodity="CO2",
+            hasCapacityVariable=False,
+            balanceLimitID="CO2 limit",
+            pathwayBalanceLimitID="CO2 budget",
+        )
+    )
+
+    xrIO.writeEnergySystemModelToNetCDF(
+        esm_original, outputFilePath=test_esM, overwriteExisting=True
+    )
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
+
+    assert list(esm_from_netcdf.balanceLimit) == [2020, 2025]
+    for ip, frame in esm_original.balanceLimit.items():
+        assert_frame_equal(frame, esm_from_netcdf.balanceLimit[ip])
+    assert_frame_equal(
+        esm_original.pathwayBalanceLimit, esm_from_netcdf.pathwayBalanceLimit
+    )
+
+
+def test_table_attribute_json_roundtrip():
+    """The JSON encoding of a table attribute keeps cell types, dtypes and the index."""
+    index = pd.MultiIndex.from_tuples([("R1", "R2"), ("R2", "R1")])
+    frame = pd.DataFrame(
+        {
+            "number": [1.5, np.nan],
+            "integer": [1, 2],
+            "flag": [True, False],
+            # an object column keeps a number as a number and a None as None
+            "mixed": pd.Series([3, None], index=index, dtype=object),
+            "text": pd.Series(["a", ""], index=index, dtype=object),
+        },
+        index=index,
+    )
+    perInvestmentPeriod = {2020: frame, 2025: None}
+
+    assert_frame_equal(
+        utilsIO.decodeTableAttribute(utilsIO.encodeTableAttribute(frame)), frame
+    )
+    decoded = utilsIO.decodeTableAttribute(
+        utilsIO.encodeTableAttribute(perInvestmentPeriod)
+    )
+    assert list(decoded) == [2020, 2025]
+    assert_frame_equal(decoded[2020], frame)
+    assert decoded[2025] is None
+
+
+def test_legacy_balanceLimit_attributes_are_read_as_none():
+    """A file written before the JSON encoding holds balanceLimit row by row.
+
+    Those attributes are dropped with a warning, instead of being rebuilt as a
+    table with the locations as columns.
+    """
+    attrs = {
+        "balanceLimit.CO2": np.array(["100.0", "False"]),
+        "balanceLimit_columns": ["R1", "lowerBound"],
+        "balanceLimit_dtypes": ["float64", "bool"],
+        "locations": ["R1"],
+    }
+    with pytest.warns(UserWarning, match="#914"):
+        tables, consumedKeys = utilsIO.extractTableAttributesFromXarray(attrs)
+
+    assert tables == {}
+    assert {
+        "balanceLimit.CO2",
+        "balanceLimit_columns",
+        "balanceLimit_dtypes",
+    } <= set(consumedKeys)
