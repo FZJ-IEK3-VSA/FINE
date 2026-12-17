@@ -329,6 +329,34 @@ def checkConnectionIndex(data, locationalEligibility):
     return data
 
 
+def checkNoEmptyConnectionValues(name, data, mapC, locationalEligibility):
+    """Raise if a location x location matrix (or a dict of them per year) has no
+    value (NaN or missing) for an eligible connection; such a value would later
+    become 0 or reach the solver as NaN (#925).
+    """
+    frames = data.items() if isinstance(data, dict) else [(None, data)]
+    for key, frame in frames:
+        if not isinstance(frame, pd.DataFrame):
+            continue
+        empty = [
+            f"{connection} (column '{loc1}', row '{loc2}')"
+            for connection, (loc1, loc2) in sorted(mapC.items())
+            if connection in locationalEligibility.index
+            and (
+                loc1 not in frame.columns
+                or loc2 not in frame.index
+                or pd.isna(frame.at[loc2, loc1])
+            )
+        ]
+        if empty:
+            where = "" if key is None else f" for {key}"
+            raise ValueError(
+                f"The {name} matrix{where} has no value for the eligible "
+                f"connection(s) {', '.join(empty)}. Give a value, or mark the "
+                "connection as not eligible in locationalEligibility."
+            )
+
+
 def checkCommodities(esM, commodities):
     """Check if the commodity is considered in the energy system model."""
     if not commodities.issubset(esM.commodities):
