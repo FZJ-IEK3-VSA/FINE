@@ -3,7 +3,6 @@ import warnings
 from pathlib import Path
 import pandas as pd
 import xarray as xr
-from netCDF4 import Dataset
 import logging
 
 from fine import utils
@@ -35,6 +34,11 @@ OPTIMUM_ONLY_VARIABLES = frozenset(RENAMED_OPTIMUM_VARIABLES.values())
 
 # Name of the variable that holds the shadow prices in the netCDF group "ShadowPrices".
 SHADOW_PRICE_VARIABLE = "shadowPrices"
+
+# Top-level netCDF groups that hold one dataset per component, and the number of group
+# levels below them: Input/{model}/{component} and
+# Results/{investment period}/{model}/{component}.
+NESTED_GROUP_DEPTH = {"Input": 2, "Results": 3}
 
 
 def _warnDeprecatedOptSumOutputLevel(optSumOutputLevel):
@@ -217,6 +221,68 @@ def convertOptimizationOutputToDatasets(esM, optSumOutputLevel=None):
     return {"Results": xr_dss}
 
 
+def _encodeAttributesForNetCDF(dataset):
+    """Return a copy of an attribute-only dataset whose attributes netCDF can store.
+
+    netCDF stores attributes as strings, numbers or lists of them. The other values that
+    the esM parameters and the performance summary hold are converted:
+
+    * a DataFrame, or a dict of DataFrames keyed by investment period: one JSON attribute
+    * a set: sorted list
+    * a dict: list of "key : value" strings
+    * a Series: one attribute "name.index" per row
+    * a bool or None: the string "True", "False" or "None"
+
+    :func:`fine.IOManagement.utilsIO.processXarrayAttributes` reverses these conversions.
+    """
+    # A shallow copy has its own attrs dict, so the dataset of the caller stays unchanged.
+    encoded = dataset.copy()
+    for attr_name, attr_value in dataset.attrs.items():
+        # The table case comes before the dict case, which would flatten the DataFrames
+        # to strings.
+        if utilsIO.isTableAttribute(attr_value):
+            utilsIO.addTableAttributeToXarray(encoded, attr_name, attr_value)
+        elif isinstance(attr_value, set):
+            encoded.attrs[attr_name] = sorted(attr_value)
+        elif isinstance(attr_value, dict):
+            encoded.attrs[attr_name] = [f"{k} : {v}" for (k, v) in attr_value.items()]
+        elif isinstance(attr_value, pd.Series):
+            for idx, value in attr_value.items():
+                encoded.attrs[f"{attr_name}.{idx}"] = value
+            del encoded.attrs[attr_name]
+        elif isinstance(attr_value, bool):
+            encoded.attrs[attr_name] = "True" if attr_value else "False"
+        elif attr_value is None:
+            encoded.attrs[attr_name] = "None"
+    return encoded
+
+
+def _flattenNestedDatasets(nested, depth, path):
+    """Yield (group path, dataset) for every dataset ``depth`` levels below ``nested``.
+
+    Entries whose key or value is None are skipped, as the writer did before it wrote
+    all groups in one pass.
+    """
+    for key, value in nested.items():
+        if key is None or value is None:
+            continue
+        if depth == 1:
+            yield f"{path}/{key}", value
+        else:
+            yield from _flattenNestedDatasets(value, depth - 1, f"{path}/{key}")
+
+
+def _nestDatasets(node, depth):
+    """Rebuild the nested dict of datasets ``depth`` group levels below a DataTree node."""
+    if depth == 0:
+        # inherit=False: the file stores no coordinates in the parent groups, and a
+        # component dataset must not pick up coordinates of another group.
+        return node.to_dataset(inherit=False)
+    return {
+        name: _nestDatasets(child, depth - 1) for name, child in node.children.items()
+    }
+
+
 def writeDatasetsToNetCDF(
     datasets,
     outputFilePath="my_esm.nc",
@@ -226,6 +292,16 @@ def writeDatasetsToNetCDF(
 ):
     """Save dictionary of xarray datasets (with esM instance data) to a netCDF
     file.
+
+    The datasets are written in one pass, through one handle of the file. Each dataset
+    becomes a netCDF group:
+
+    * ``Input/{model}/{component}`` and ``Results/{investment period}/{model}/{component}``
+      for the datasets of the components, with zlib compression,
+    * ``ShadowPrices`` for the shadow prices, a DataArray stored as variable
+      ``shadowPrices``,
+    * one group per other key, e.g. ``Parameters`` or ``PerformanceSummary``, for datasets
+      that hold attributes only.
 
     **Required arguments:**
 
@@ -245,7 +321,8 @@ def writeDatasetsToNetCDF(
     :param mode: Write (‘w’) or append (‘a’) mode.
 
         * If mode=’w’, any existing file at this location will be overwritten.
-        * If mode=’a’, existing variables will be overwritten.
+        * If mode=’a’, groups of other esMs in the file are kept and existing variables
+          of the written groups are overwritten.
 
         |br| * the default value is 'a'
     :type mode: string
@@ -257,138 +334,41 @@ def writeDatasetsToNetCDF(
     :type groupPrefix: string
 
     """
-    # Create netCDF file, remove existant
     if removeExisting:
         if Path(outputFilePath).is_file():
             Path(outputFilePath).unlink()
-
+    # The netCDF library cannot append to a file that does not exist.
     if not Path(outputFilePath).is_file():
-        with Dataset(outputFilePath, "w", format="NETCDF4") as _:
-            pass
+        mode = "w"
 
-    for group in datasets.keys():
-        if group in ("Parameters", "PerformanceSummary", "Optimization"):
-            xarray_dataset = datasets[group]
-            _xarray_dataset = (
-                xarray_dataset.copy()
-            )  # Copying to avoid errors due to change of size during iteration
-
-            for attr_name, attr_value in _xarray_dataset.attrs.items():
-                # a DataFrame, or a dict of DataFrames keyed by investment
-                # period, is written as one JSON attribute. This comes before
-                # the dict case, which would flatten the DataFrames to strings.
-                if utilsIO.isTableAttribute(attr_value):
-                    utilsIO.addTableAttributeToXarray(
-                        xarray_dataset, attr_name, attr_value
-                    )
-
-                # if the attribute is set, convert into sorted list
-                elif isinstance(attr_value, set):
-                    xarray_dataset.attrs[attr_name] = sorted(
-                        xarray_dataset.attrs[attr_name]
-                    )
-
-                # if the attribute is dict, convert into a "flattened" list
-                elif isinstance(attr_value, dict):
-                    xarray_dataset.attrs[attr_name] = list(
-                        f"{k} : {v}"
-                        for (k, v) in xarray_dataset.attrs[attr_name].items()
-                    )
-
-                # if the attribute is pandas series, add a new attribute corresponding
-                # to each row.
-                elif isinstance(attr_value, pd.Series):
-                    for idx, value in attr_value.items():
-                        xarray_dataset.attrs.update({f"{attr_name}.{idx}": value})
-
-                    # Delete the original attribute
-                    del xarray_dataset.attrs[attr_name]
-
-                # if the attribute is bool, add a corresponding string
-                elif isinstance(attr_value, bool):
-                    xarray_dataset.attrs[attr_name] = (
-                        "True" if attr_value is True else "False"
-                    )
-
-                # if the attribute is None, add a corresponding string
-                elif attr_value is None:
-                    xarray_dataset.attrs[attr_name] = "None"
-
-            if groupPrefix:
-                group_path = f"{groupPrefix}/{group}"
-            else:
-                group_path = f"{group}"
-
-            xarray_dataset.to_netcdf(
-                path=f"{outputFilePath}",
-                # Datasets per component will be reflectes as groups in the NetCDF file.
-                group=group_path,
-                # Use mode='a' to append datasets to existing file. Variables will be overwritten.
-                mode=mode,
-            )
-
+    root = f"/{groupPrefix}" if groupPrefix else ""
+    tree_datasets = {}
+    # Use zlib variable compression to reduce filesize with little performance loss for our
+    # use-case (level 9 more than doubles the write time for little gain, see #120).
+    compressed_groups = []
+    for group, data in datasets.items():
+        if group in NESTED_GROUP_DEPTH:
+            for path, dataset in _flattenNestedDatasets(
+                data, NESTED_GROUP_DEPTH[group], f"{root}/{group}"
+            ):
+                tree_datasets[path] = dataset
+                compressed_groups.append(path)
         elif group == "ShadowPrices":
-            # One DataArray (dims component, space, time, ip), written as the variable
-            # SHADOW_PRICE_VARIABLE of its own group.
-            shadow_prices = datasets[group].to_dataset(name=SHADOW_PRICE_VARIABLE)
-            shadow_prices.to_netcdf(
-                path=f"{outputFilePath}",
-                group=f"{groupPrefix}/{group}" if groupPrefix else group,
-                mode=mode,
-                encoding={SHADOW_PRICE_VARIABLE: {"zlib": True, "complevel": 5}},
+            tree_datasets[f"{root}/{group}"] = data.to_dataset(
+                name=SHADOW_PRICE_VARIABLE
             )
-
-        elif group == "Results":
-            for ip in datasets[group].keys():
-                for model, comps in datasets[group][ip].items():
-                    for component in comps.keys():
-                        if component is not None:
-                            if groupPrefix:
-                                group_path = (
-                                    f"{groupPrefix}/{group}/{ip}/{model}/{component}"
-                                )
-                            else:
-                                group_path = f"{group}/{ip}/{model}/{component}"
-                            datasets[group][ip][model][component].to_netcdf(
-                                path=f"{outputFilePath}",
-                                # Datasets per component will be reflectes as groups in the NetCDF file.
-                                group=group_path,
-                                # Use mode='a' to append datasets to existing file. Variables will be overwritten.
-                                mode=mode,
-                                # Use zlib variable compression to reduce filesize with little performance loss
-                                # for our use-case (level 9 more than doubles the write time
-                                # for little gain, see #120).
-                                encoding={
-                                    var: {"zlib": True, "complevel": 5}
-                                    for var in list(
-                                        datasets[group][ip][model][component].data_vars
-                                    )
-                                },
-                            )
+            compressed_groups.append(f"{root}/{group}")
         else:
-            for model, comps in datasets[group].items():
-                for component in comps.keys():
-                    if component is not None:
-                        if groupPrefix:
-                            group_path = f"{groupPrefix}/{group}/{model}/{component}"
-                        else:
-                            group_path = f"{group}/{model}/{component}"
-                        datasets[group][model][component].to_netcdf(
-                            path=f"{outputFilePath}",
-                            # Datasets per component will be reflectes as groups in the NetCDF file.
-                            group=group_path,
-                            # Use mode='a' to append datasets to existing file. Variables will be overwritten.
-                            mode=mode,
-                            # Use zlib variable compression to reduce filesize with little performance loss
-                            # for our use-case (level 9 more than doubles the write time
-                            # for little gain, see #120).
-                            encoding={
-                                var: {"zlib": True, "complevel": 5}
-                                for var in list(
-                                    datasets[group][model][component].data_vars
-                                )
-                            },
-                        )
+            tree_datasets[f"{root}/{group}"] = _encodeAttributesForNetCDF(data)
+
+    tree = xr.DataTree.from_dict(tree_datasets)
+    encoding = {
+        path: {
+            var: {"zlib": True, "complevel": 5} for var in tree_datasets[path].data_vars
+        }
+        for path in compressed_groups
+    }
+    tree.to_netcdf(outputFilePath, mode=mode, encoding=encoding)
 
 
 def _registerLoadedExtraSummaryRows(esM, modelingClass, optSum):
@@ -742,23 +722,13 @@ def writeEnergySystemModelToNetCDF(
     utils.output("\nWriting output to netCDF... ", esM.verboseLogLevel, 0)
     _t = time.time()
 
-    xr_dss_input = convertOptimizationInputToDatasets(esM)
-    writeDatasetsToNetCDF(xr_dss_input, outputFilePath, groupPrefix=groupPrefix)
-    if _hasResults(esM):
-        xr_dss_output = convertOptimizationOutputToDatasets(esM)
-        xr_dss_output.update(convertObjectiveValueToDatasets(esM))
-        if "performanceSummary" in vars(esM):
-            xr_dss_performance = convertPerformanceSummaryToDatasets(esM)
-            xr_dss_output["PerformanceSummary"] = xr_dss_performance[
-                "PerformanceSummary"
-            ]
-        if includeShadowPrices and esM.pyM is not None:  # a read esM has no pyM
-            xr_dss_shadowPrices = utilsIO.getShadowPriceXarray(
-                esM, constraint_str=shadowPriceConstraintStr
-            )
-            xr_dss_output["ShadowPrices"] = xr_dss_shadowPrices
-        logger.debug("Output datasets keys: %s", list(xr_dss_output.keys()))
-        writeDatasetsToNetCDF(xr_dss_output, outputFilePath, groupPrefix=groupPrefix)
+    xr_dss = writeEnergySystemModelToDatasets(
+        esM,
+        includeShadowPrices=includeShadowPrices,
+        shadowPriceConstraintStr=shadowPriceConstraintStr,
+    )
+    logger.debug("Datasets keys: %s", list(xr_dss.keys()))
+    writeDatasetsToNetCDF(xr_dss, outputFilePath, groupPrefix=groupPrefix)
 
     utils.output("Done. (%.4f" % (time.time() - _t) + " sec)", esM.verboseLogLevel, 0)
 
@@ -825,6 +795,8 @@ def readNetCDFToDatasets(filePath="my_esm.nc", groupPrefix=None, lazy_load=False
     """Read optimization results from grouped netCDF file to dictionary of
     xr.Datasets.
 
+    All groups are read in one pass, through one handle of the file.
+
     :param filePath: output file name of netCDF file (can include full path)
         |br| * the default value is "my_esm.nc"
     :type filePath: string
@@ -844,102 +816,23 @@ def readNetCDFToDatasets(filePath="my_esm.nc", groupPrefix=None, lazy_load=False
         for each component.
     :rtype: Nested dict
     """
-    with Dataset(filePath, "r", format="NETCDF4") as rootgrp:
-        if groupPrefix:
-            group_keys = rootgrp[groupPrefix].groups
-        else:
-            group_keys = rootgrp.groups
+    tree = xr.open_datatree(filePath, group=groupPrefix)
+    if not lazy_load:
+        tree.load()
+        tree.close()
 
-    if lazy_load:
-        loader = xr.open_dataset
-    else:
-        loader = xr.load_dataset
-
-    if not groupPrefix:
-        xr_dss = {}
-        # read input from netcdf
-        xr_dss["Input"] = {
-            model_key: {
-                comp_key: loader(filePath, group=f"Input/{model_key}/{comp_key}")
-                for comp_key in group_keys["Input"][model_key].groups
-            }
-            for model_key in group_keys["Input"].groups
-        }
-        # read results from netcdf
-        if "Results" in group_keys:
-            xr_dss["Results"] = {
-                ip_key: {
-                    model_key: {
-                        comp_key: loader(
-                            filePath, group=f"Results/{ip_key}/{model_key}/{comp_key}"
-                        )
-                        for comp_key in group_keys["Results"][ip_key][model_key].groups
-                    }
-                    for model_key in group_keys["Results"][ip_key].groups
-                }
-                for ip_key in group_keys["Results"].groups
-            }
-        # read parameters from netcdf
-        xr_dss["Parameters"] = xr.load_dataset(filePath, group="Parameters")
-        # read performance summary from netcdf (if exists)
-        if "PerformanceSummary" in group_keys:
-            xr_dss["PerformanceSummary"] = xr.load_dataset(
-                filePath, group="PerformanceSummary"
-            )
-        # read the objective value (missing in files written by older FINE versions)
-        if "Optimization" in group_keys:
-            xr_dss["Optimization"] = xr.load_dataset(filePath, group="Optimization")
-    else:
-        xr_dss = {}
-        # read input from netcdf
-        xr_dss["Input"] = {
-            model_key: {
-                comp_key: loader(
-                    filePath,
-                    group=f"{groupPrefix}/Input/{model_key}/{comp_key}",
-                )
-                for comp_key in group_keys["Input"][model_key].groups
-            }
-            for model_key in group_keys["Input"].groups
-        }
-        # read results from netcdf
-        if "Results" in group_keys:
-            xr_dss["Results"] = {
-                ip_key: {
-                    model_key: {
-                        comp_key: loader(
-                            filePath,
-                            group=f"{groupPrefix}/Results/{ip_key}/{model_key}/{comp_key}",
-                        )
-                        for comp_key in group_keys["Results"][ip_key][model_key].groups
-                    }
-                    for model_key in group_keys["Results"][ip_key].groups
-                }
-                for ip_key in group_keys["Results"].groups
-            }
-        # read parameters from netcdf
-        xr_dss["Parameters"] = xr.load_dataset(
-            filePath, group=f"{groupPrefix}/Parameters"
-        )
-        # read performance summary from netcdf (if exists)
-        if "PerformanceSummary" in group_keys:
-            xr_dss["PerformanceSummary"] = xr.load_dataset(
-                filePath, group=f"{groupPrefix}/PerformanceSummary"
-            )
-        # read the objective value (missing in files written by older FINE versions)
-        if "Optimization" in group_keys:
-            xr_dss["Optimization"] = xr.load_dataset(
-                filePath, group=f"{groupPrefix}/Optimization"
-            )
-
-    # read shadow prices from netcdf (if exists), as the DataArray that
-    # writeEnergySystemModelToDatasets returns
-    if "ShadowPrices" in group_keys:
-        xr_dss["ShadowPrices"] = loader(
-            filePath,
-            group=f"{groupPrefix}/ShadowPrices" if groupPrefix else "ShadowPrices",
-        )[SHADOW_PRICE_VARIABLE]
-
+    xr_dss = {}
+    for group, node in tree.children.items():
+        if group in NESTED_GROUP_DEPTH:
+            xr_dss[group] = _nestDatasets(node, NESTED_GROUP_DEPTH[group])
+        elif group == "ShadowPrices":
+            # the DataArray that writeEnergySystemModelToDatasets returns
+            xr_dss[group] = node.to_dataset(inherit=False)[SHADOW_PRICE_VARIABLE]
+        elif not node.children:
+            # a dataset that holds attributes only, e.g. "Parameters". Groups with
+            # subgroups are skipped: without groupPrefix, they hold the esMs written with
+            # a groupPrefix to the same file.
+            xr_dss[group] = node.to_dataset(inherit=False)
     return xr_dss
 
 
