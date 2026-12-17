@@ -745,6 +745,234 @@ def test_output_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
         xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
         xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
     )
+    assert esm_from_netcdf.objectiveValue == esm_original.objectiveValue
+
+
+def test_esm_read_from_netcdf_is_written_back_with_its_results(
+    minimal_test_esM, tmp_path
+):
+    """Writing a model read from netCDF writes its results and objective value again."""
+    esm_original = minimal_test_esM
+    esm_original.optimize()
+    esm_from_netcdf = esm_original
+    for name in ("first.nc", "second.nc"):
+        path = str(tmp_path / name)
+        xrIO.writeEnergySystemModelToNetCDF(
+            esm_from_netcdf, outputFilePath=path, overwriteExisting=True
+        )
+        esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=path)
+
+    assert esm_from_netcdf.objectiveValue == esm_original.objectiveValue
+    assert_nested_xarray_dict_matches(
+        xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
+        xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
+    )
+
+
+def test_results_without_objective_value_are_written(minimal_test_esM):
+    """A file written before the objective value was stored restores results without it.
+
+    Such a model is still written with its results, but without the objective value.
+    """
+    minimal_test_esM.optimize()
+    datasets = xrIO.writeEnergySystemModelToDatasets(minimal_test_esM)
+    del datasets["Optimization"]
+
+    esm_from_datasets = xrIO.convertDatasetsToEnergySystemModel(datasets)
+    assert esm_from_datasets.objectiveValue is None
+
+    written = xrIO.writeEnergySystemModelToDatasets(esm_from_datasets)
+    assert "Results" in written
+    assert "Optimization" not in written
+
+
+def test_esm_without_results_is_written_without_results(minimal_test_esM):
+    written = xrIO.writeEnergySystemModelToDatasets(minimal_test_esM)
+
+    assert set(written) == {"Input", "Parameters"}
+
+
+def _subclass_test_esM():
+    """Model with ConversionDynamic, ConversionPartLoad and Sink, which take inherited
+    arguments through **kwargs, and 1.5 h time steps.
+    """
+    numberOfTimeSteps = 8
+    hoursPerTimeStep = 1.5
+    esM = fn.EnergySystemModel(
+        locations={"region1"},
+        numberOfTimeSteps=numberOfTimeSteps,
+        hoursPerTimeStep=hoursPerTimeStep,
+        commodities={"electricity", "methane", "heat", "hydrogen"},
+        commodityUnitsDict={
+            "electricity": "kW",
+            "methane": "kW",
+            "heat": "kW",
+            "hydrogen": "kW",
+        },
+        verboseLogLevel=2,
+    )
+    esM.add(
+        fn.ConversionDynamic(
+            esM=esM,
+            name="Methane heater",
+            physicalUnit="kW",
+            commodityConversionFactors={"methane": -1, "heat": 1},
+            hasCapacityVariable=True,
+            capacityMax=77.0,
+            investPerCapacity=123.0,
+            opexPerOperation=0.5,
+            bigM=1000,
+            maintenanceTime=3,
+            maintenanceOccurrences=1,
+        )
+    )
+    partLoadData = pd.DataFrame({"x": [0.1, 0.4, 0.7, 1.0], "y": [0.5, 0.6, 0.65, 0.6]})
+    esM.add(
+        fn.ConversionPartLoad(
+            esM=esM,
+            name="Electrolyzer",
+            physicalUnit="kW",
+            commodityConversionFactors={"electricity": -1, "hydrogen": 1},
+            commodityConversionFactorsPartLoad={
+                "electricity": -1,
+                "hydrogen": partLoadData,
+            },
+            nSegments=2,
+            hasCapacityVariable=True,
+            hasIsBuiltBinaryVariable=True,
+            bigM=999,
+            investPerCapacity=900.0,
+        )
+    )
+    for name, commodity, cost in (
+        ("Heating grid", "heat", 1.0),
+        ("Methane purchase", "methane", 0.05),
+        ("Electricity purchase", "electricity", 0.1),
+    ):
+        esM.add(
+            fn.Source(
+                esM=esM,
+                name=name,
+                commodity=commodity,
+                hasCapacityVariable=False,
+                commodityCost=cost,
+            )
+        )
+    for name, commodity in (("Heat demand", "heat"), ("Hydrogen demand", "hydrogen")):
+        esM.add(
+            fn.Sink(
+                esM=esM,
+                name=name,
+                commodity=commodity,
+                hasCapacityVariable=False,
+                operationRateFix=pd.Series(
+                    [10.0 * hoursPerTimeStep] * numberOfTimeSteps
+                ),
+            )
+        )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Heat export",
+            commodity="heat",
+            hasCapacityVariable=True,
+            investPerCapacity=0.1,
+            commodityRevenue=0.06,
+            yearlyFullLoadHoursMax=3.0,
+        )
+    )
+    return esM
+
+
+def _single_time_step_lopf_esM():
+    """Two-node model with one time step and an LOPF connection."""
+    locations = ["cluster_1", "cluster_2"]
+    esM = fn.EnergySystemModel(
+        locations=set(locations),
+        commodities={"electricity"},
+        numberOfTimeSteps=1,
+        commodityUnitsDict={"electricity": "GW"},
+        hoursPerTimeStep=1,
+        verboseLogLevel=2,
+    )
+    esM.add(
+        fn.Source(
+            esM=esM,
+            name="Source",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            commodityCost=0.1,
+            operationRateMax=pd.DataFrame({"cluster_1": [1000.0], "cluster_2": [0.0]}),
+        )
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="electricity",
+            hasCapacityVariable=False,
+            operationRateFix=pd.DataFrame({"cluster_1": [0.0], "cluster_2": [100.0]}),
+        )
+    )
+    esM.add(
+        fn.LinearOptimalPowerFlow(
+            esM=esM,
+            name="DC cables",
+            commodity="electricity",
+            distances=pd.DataFrame(
+                [[0.0, 100.0], [100.0, 0.0]], index=locations, columns=locations
+            ),
+            reactances=pd.DataFrame(
+                [[0.0, 0.1], [0.1, 0.0]], index=locations, columns=locations
+            ),
+            hasCapacityVariable=False,
+        )
+    )
+    return esM
+
+
+@pytest.mark.parametrize(
+    "componentClass, parentClass",
+    [
+        (fn.ConversionDynamic, fn.Conversion),
+        (fn.ConversionPartLoad, fn.Conversion),
+        (fn.Sink, fn.Source),
+    ],
+)
+def test_export_writes_the_inherited_component_arguments(componentClass, parentClass):
+    """These classes take their parent's arguments through **kwargs; all must be exported."""
+    _, compDict = exportToDict(_subclass_test_esM())
+    expected = set(inspect.getfullargspec(componentClass.__init__).args) | set(
+        inspect.getfullargspec(parentClass.__init__).args
+    )
+    expected -= {"self", "esM"}
+    for name, exported in compDict[componentClass.__name__].items():
+        missing = expected - set(exported)
+        assert not missing, f"{name}: not exported: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_subclass_test_esM, _single_time_step_lopf_esM],
+    ids=["subclass components", "single time step"],
+)
+def test_optimized_esm_to_netcdf_and_back(build, tmp_path):
+    test_esM = str(tmp_path / "test_esM.nc")
+    esm_original = build()
+    esm_original.optimize(
+        timeSeriesAggregation=False,
+        solver=ImplementedSolvers.STANDARD_SOLVER.value,
+    )
+    xrIO.writeEnergySystemModelToNetCDF(
+        esm_original, outputFilePath=test_esM, overwriteExisting=True
+    )
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
+
+    compare_esm_inputs(esm_original, esm_from_netcdf)
+    assert_nested_xarray_dict_matches(
+        xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
+        xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
+    )
 
 
 def _subclass_test_esM():
@@ -1328,7 +1556,13 @@ def test_shadow_prices_survive_writing_to_netcdf(
     xr.testing.assert_allclose(actual, expected)
     assert actual.attrs == expected.attrs
     # the model is still read from the file; the shadow prices are not part of it
-    xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix=groupPrefix)
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix=groupPrefix)
+    # a read model has no Pyomo model, so it is written without shadow prices
+    written = xrIO.writeEnergySystemModelToDatasets(
+        esm_from_netcdf, includeShadowPrices=True
+    )
+    assert "Results" in written
+    assert "ShadowPrices" not in written
 
 
 def _esM_with_component_limit():
