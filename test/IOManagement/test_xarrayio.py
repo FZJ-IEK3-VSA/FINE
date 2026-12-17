@@ -539,12 +539,8 @@ def compare_values(value_1, value_2):
         value_1.index = value_1.index.set_names(names=[None])
         value_2.index = value_2.index.set_names(names=[None])
 
-        # The reader names a series after its netCDF variable (e.g. ts_operationRateFix).
         assert_series_equal(
-            value_1.sort_index(),
-            value_2.sort_index(),
-            check_dtype=False,
-            check_names=False,
+            value_1.sort_index(), value_2.sort_index(), check_dtype=False
         )
 
     else:
@@ -552,14 +548,20 @@ def compare_values(value_1, value_2):
 
 
 def compare_dicts(dict_1: dict, dict_2: dict):
-    """Iterate over the dict key-value pairs and compare those with
-    `compare_values().
+    """Compare two nested dicts key by key with `compare_values()`.
+
+    A key that only one of the dicts holds fails the comparison.
     """
-    for (key_1, value_1), (key_2, value_2) in zip(dict_1.items(), dict_2.items()):
+    assert set(dict_1) == set(dict_2), (
+        f"only in the first dict: {set(dict_1) - set(dict_2)}, "
+        f"only in the second dict: {set(dict_2) - set(dict_1)}"
+    )
+    for key, value_1 in dict_1.items():
+        value_2 = dict_2[key]
         if isinstance(value_1, dict):
+            assert isinstance(value_2, dict), f"{key}: expected a dict, got {value_2!r}"
             compare_dicts(value_1, value_2)
         else:
-            assert key_1 == key_2
             compare_values(value_1, value_2)
 
 
@@ -790,189 +792,6 @@ def test_esm_without_results_is_written_without_results(minimal_test_esM):
     written = xrIO.writeEnergySystemModelToDatasets(minimal_test_esM)
 
     assert set(written) == {"Input", "Parameters"}
-
-
-def _subclass_test_esM():
-    """Model with ConversionDynamic, ConversionPartLoad and Sink, which take inherited
-    arguments through **kwargs, and 1.5 h time steps.
-    """
-    numberOfTimeSteps = 8
-    hoursPerTimeStep = 1.5
-    esM = fn.EnergySystemModel(
-        locations={"region1"},
-        numberOfTimeSteps=numberOfTimeSteps,
-        hoursPerTimeStep=hoursPerTimeStep,
-        commodities={"electricity", "methane", "heat", "hydrogen"},
-        commodityUnitsDict={
-            "electricity": "kW",
-            "methane": "kW",
-            "heat": "kW",
-            "hydrogen": "kW",
-        },
-        verboseLogLevel=2,
-    )
-    esM.add(
-        fn.ConversionDynamic(
-            esM=esM,
-            name="Methane heater",
-            physicalUnit="kW",
-            commodityConversionFactors={"methane": -1, "heat": 1},
-            hasCapacityVariable=True,
-            capacityMax=77.0,
-            investPerCapacity=123.0,
-            opexPerOperation=0.5,
-            bigM=1000,
-            maintenanceTime=3,
-            maintenanceOccurrences=1,
-        )
-    )
-    partLoadData = pd.DataFrame({"x": [0.1, 0.4, 0.7, 1.0], "y": [0.5, 0.6, 0.65, 0.6]})
-    esM.add(
-        fn.ConversionPartLoad(
-            esM=esM,
-            name="Electrolyzer",
-            physicalUnit="kW",
-            commodityConversionFactors={"electricity": -1, "hydrogen": 1},
-            commodityConversionFactorsPartLoad={
-                "electricity": -1,
-                "hydrogen": partLoadData,
-            },
-            nSegments=2,
-            hasCapacityVariable=True,
-            hasIsBuiltBinaryVariable=True,
-            bigM=999,
-            investPerCapacity=900.0,
-        )
-    )
-    for name, commodity, cost in (
-        ("Heating grid", "heat", 1.0),
-        ("Methane purchase", "methane", 0.05),
-        ("Electricity purchase", "electricity", 0.1),
-    ):
-        esM.add(
-            fn.Source(
-                esM=esM,
-                name=name,
-                commodity=commodity,
-                hasCapacityVariable=False,
-                commodityCost=cost,
-            )
-        )
-    for name, commodity in (("Heat demand", "heat"), ("Hydrogen demand", "hydrogen")):
-        esM.add(
-            fn.Sink(
-                esM=esM,
-                name=name,
-                commodity=commodity,
-                hasCapacityVariable=False,
-                operationRateFix=pd.Series(
-                    [10.0 * hoursPerTimeStep] * numberOfTimeSteps
-                ),
-            )
-        )
-    esM.add(
-        fn.Sink(
-            esM=esM,
-            name="Heat export",
-            commodity="heat",
-            hasCapacityVariable=True,
-            investPerCapacity=0.1,
-            commodityRevenue=0.06,
-            yearlyFullLoadHoursMax=3.0,
-        )
-    )
-    return esM
-
-
-def _single_time_step_lopf_esM():
-    """Two-node model with one time step and an LOPF connection."""
-    locations = ["cluster_1", "cluster_2"]
-    esM = fn.EnergySystemModel(
-        locations=set(locations),
-        commodities={"electricity"},
-        numberOfTimeSteps=1,
-        commodityUnitsDict={"electricity": "GW"},
-        hoursPerTimeStep=1,
-        verboseLogLevel=2,
-    )
-    esM.add(
-        fn.Source(
-            esM=esM,
-            name="Source",
-            commodity="electricity",
-            hasCapacityVariable=False,
-            commodityCost=0.1,
-            operationRateMax=pd.DataFrame({"cluster_1": [1000.0], "cluster_2": [0.0]}),
-        )
-    )
-    esM.add(
-        fn.Sink(
-            esM=esM,
-            name="Demand",
-            commodity="electricity",
-            hasCapacityVariable=False,
-            operationRateFix=pd.DataFrame({"cluster_1": [0.0], "cluster_2": [100.0]}),
-        )
-    )
-    esM.add(
-        fn.LinearOptimalPowerFlow(
-            esM=esM,
-            name="DC cables",
-            commodity="electricity",
-            distances=pd.DataFrame(
-                [[0.0, 100.0], [100.0, 0.0]], index=locations, columns=locations
-            ),
-            reactances=pd.DataFrame(
-                [[0.0, 0.1], [0.1, 0.0]], index=locations, columns=locations
-            ),
-            hasCapacityVariable=False,
-        )
-    )
-    return esM
-
-
-@pytest.mark.parametrize(
-    "componentClass, parentClass",
-    [
-        (fn.ConversionDynamic, fn.Conversion),
-        (fn.ConversionPartLoad, fn.Conversion),
-        (fn.Sink, fn.Source),
-    ],
-)
-def test_export_writes_the_inherited_component_arguments(componentClass, parentClass):
-    """These classes take their parent's arguments through **kwargs; all must be exported."""
-    _, compDict = exportToDict(_subclass_test_esM())
-    expected = set(inspect.getfullargspec(componentClass.__init__).args) | set(
-        inspect.getfullargspec(parentClass.__init__).args
-    )
-    expected -= {"self", "esM"}
-    for name, exported in compDict[componentClass.__name__].items():
-        missing = expected - set(exported)
-        assert not missing, f"{name}: not exported: {sorted(missing)}"
-
-
-@pytest.mark.parametrize(
-    "build",
-    [_subclass_test_esM, _single_time_step_lopf_esM],
-    ids=["subclass components", "single time step"],
-)
-def test_optimized_esm_to_netcdf_and_back(build, tmp_path):
-    test_esM = str(tmp_path / "test_esM.nc")
-    esm_original = build()
-    esm_original.optimize(
-        timeSeriesAggregation=False,
-        solver=ImplementedSolvers.STANDARD_SOLVER.value,
-    )
-    xrIO.writeEnergySystemModelToNetCDF(
-        esm_original, outputFilePath=test_esM, overwriteExisting=True
-    )
-    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(filePath=test_esM)
-
-    compare_esm_inputs(esm_original, esm_from_netcdf)
-    assert_nested_xarray_dict_matches(
-        xrIO.convertOptimizationOutputToDatasets(esm_from_netcdf)["Results"],
-        xrIO.convertOptimizationOutputToDatasets(esm_original)["Results"],
-    )
 
 
 def _subclass_test_esM():
@@ -1437,6 +1256,11 @@ def test_saving_clustered_timeseries_to_xarray(perfectForesight_test_esM, tmp_pa
 
     esm_pf_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(
         filePath=path_to_output_file_str
+    )
+    # The reader drops the clustered time series, which are not model inputs, so the
+    # read model is clustered again with the same settings before the comparison.
+    esm_pf_from_netcdf.aggregateTemporally(
+        numberOfTypicalPeriods=1, numberOfTimeStepsPerPeriod=2
     )
 
     compare_esm_inputs(esm_original_pf, esm_pf_from_netcdf)

@@ -619,7 +619,9 @@ def addTimeSeriesVariableToDict(
         # "time" is only a scalar coordinate. Restore it as a dimension.
         comp_var_xr = comp_var_xr.expand_dims("time")
     if len(comp_var_xr.space.dims) == 0:
-        df = comp_var_xr.to_series()
+        # to_series names the series after the netCDF variable (e.g. ts_operationRateFix);
+        # the series the user passed has no name.
+        df = comp_var_xr.to_series().rename(None)
     elif drop_component:
         df = comp_var_xr.drop("component").to_dataframe().unstack(level=1)
     elif "space_2" in comp_var_xr.dims:
