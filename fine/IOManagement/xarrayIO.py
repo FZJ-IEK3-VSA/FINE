@@ -752,7 +752,7 @@ def writeEnergySystemModelToNetCDF(
             xr_dss_output["PerformanceSummary"] = xr_dss_performance[
                 "PerformanceSummary"
             ]
-        if includeShadowPrices:
+        if includeShadowPrices and esM.pyM is not None:  # a read esM has no pyM
             xr_dss_shadowPrices = utilsIO.getShadowPriceXarray(
                 esM, constraint_str=shadowPriceConstraintStr
             )
@@ -806,7 +806,7 @@ def writeEnergySystemModelToDatasets(
                 "PerformanceSummary"
             ]
 
-        if includeShadowPrices:
+        if includeShadowPrices and esM.pyM is not None:  # a read esM has no pyM
             xr_dss_shadowPrices = utilsIO.getShadowPriceXarray(
                 esM, constraint_str=shadowPriceConstraintStr
             )

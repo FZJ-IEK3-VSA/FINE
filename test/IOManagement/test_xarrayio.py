@@ -1373,7 +1373,13 @@ def test_shadow_prices_survive_writing_to_netcdf(
     xr.testing.assert_allclose(actual, expected)
     assert actual.attrs == expected.attrs
     # the model is still read from the file; the shadow prices are not part of it
-    xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix=groupPrefix)
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix=groupPrefix)
+    # a read model has no Pyomo model, so it is written without shadow prices
+    written = xrIO.writeEnergySystemModelToDatasets(
+        esm_from_netcdf, includeShadowPrices=True
+    )
+    assert "Results" in written
+    assert "ShadowPrices" not in written
 
 
 def _esM_with_component_limit():
