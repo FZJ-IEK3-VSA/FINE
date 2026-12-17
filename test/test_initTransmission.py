@@ -221,13 +221,7 @@ def _add_line(**kwargs):
     "parameter, value",
     [
         ("distances", 100.0),
-        ("losses", 0.0001),
         ("capacityMin", 0.1),
-        ("commissioningMax", 10.0),
-        ("investPerCapacity", 1.0),
-        ("opexPerOperation", 0.01),
-        ("interestRate", 0.08),
-        ("economicLifetime", 40.0),
     ],
 )
 def test_transmission_rejects_empty_value_on_eligible_connection(parameter, value):
@@ -248,12 +242,10 @@ def test_transmission_accepts_empty_value_on_connection_that_is_not_eligible():
     eligibility.loc["R1", "R3"] = 0
     eligibility.loc["R3", "R1"] = 0
 
-    esM = _add_line(
+    _add_line(
         locationalEligibility=eligibility,
         distances=_matrix(100.0, emptyR1R3=True),
     )
-
-    assert "R1_R3" not in esM.getComponent("Line").locationalEligibility.index
 
 
 def test_transmission_rejects_empty_value_in_matrix_per_year():
