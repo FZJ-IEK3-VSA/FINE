@@ -726,6 +726,39 @@ def test_input_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
     compare_esm_inputs(esm_original, esm_from_netcdf)
 
 
+def test_several_esms_in_one_netcdf_file(minimal_test_esM, tmp_path):
+    """Several esMs written to one file, without and with groupPrefix, are read back
+    each on its own: writing one esM keeps the groups of the others, and reading
+    without groupPrefix skips the groups of the esMs written with one.
+    """
+    path = str(tmp_path / "several_esms.nc")
+    esM = minimal_test_esM
+    xrIO.writeEnergySystemModelToNetCDF(esM, outputFilePath=path)
+    esM.optimize()
+    xrIO.writeEnergySystemModelToNetCDF(esM, outputFilePath=path, groupPrefix="run1")
+
+    # the esM written without groupPrefix, before the optimization
+    assert set(xrIO.readNetCDFToDatasets(path)) == {"Input", "Parameters"}
+    compare_esm_inputs(esM, xrIO.readNetCDFtoEnergySystemModel(path))
+    esm_from_netcdf = xrIO.readNetCDFtoEnergySystemModel(path, groupPrefix="run1")
+    compare_esm_inputs(esM, esm_from_netcdf)
+    compare_esm_outputs(esM, esm_from_netcdf)
+
+
+def test_lazy_load_reads_same_datasets(minimal_test_esM, tmp_path):
+    """Reading a netCDF file with and without lazy_load gives the same datasets."""
+    path = str(tmp_path / "lazy.nc")
+    minimal_test_esM.optimize()
+    xrIO.writeEnergySystemModelToNetCDF(minimal_test_esM, outputFilePath=path)
+
+    eager = xrIO.readNetCDFToDatasets(path)
+    lazy = xrIO.readNetCDFToDatasets(path, lazy_load=True)
+
+    assert_nested_xarray_dict_matches(lazy["Input"], eager["Input"], "Input")
+    assert_nested_xarray_dict_matches(lazy["Results"], eager["Results"])
+    xr.testing.assert_identical(lazy["Parameters"], eager["Parameters"])
+
+
 def test_output_esm_to_netcdf_and_back(minimal_test_esM, tmp_path):
     """Optimize an esM, write it to  netCDF, then load the esM from this file.
     Compare if both esMs are identical. Inputs are compared with exportToDict,
