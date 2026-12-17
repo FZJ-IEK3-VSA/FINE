@@ -463,6 +463,7 @@ def convertDatasetsToEnergySystemModel(datasets):
                             component,
                             variable,
                             drop_component=False,
+                            locations=esm_dict["locations"],
                         )
 
                     # STEP 4 (iv). Set 0d data

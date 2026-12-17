@@ -539,9 +539,12 @@ def processXarrayAttributes(xarray_dataset):
             else:
                 xarray_dataset.attrs[attr_name] = set(attr_value)
 
-        # sometimes ints are converted to numpy numbers while saving, but these should strictly be ints
-        elif isinstance(attr_value, np.number):
+        # netCDF returns numbers as numpy scalars. Convert them to Python numbers, keeping
+        # floats as floats (e.g. hoursPerTimeStep=0.25).
+        elif isinstance(attr_value, np.integer):
             xarray_dataset.attrs[attr_name] = int(attr_value)
+        elif isinstance(attr_value, np.floating):
+            xarray_dataset.attrs[attr_name] = float(attr_value)
 
         # convert string values
         elif isinstance(attr_value, str):
@@ -611,6 +614,10 @@ def addTimeSeriesVariableToDict(
 
     :return: component_dict
     """
+    if "time" not in comp_var_xr.dims:
+        # The writer squeezes dimensions of length 1, so in a model with one time step
+        # "time" is only a scalar coordinate. Restore it as a dimension.
+        comp_var_xr = comp_var_xr.expand_dims("time")
     if len(comp_var_xr.space.dims) == 0:
         df = comp_var_xr.to_series()
     elif drop_component:
@@ -703,7 +710,12 @@ def add2dVariableToDict(
 
 
 def add1dVariableToDict(
-    component_dict, comp_var_xr, component, variable, drop_component=True
+    component_dict,
+    comp_var_xr,
+    component,
+    variable,
+    drop_component=True,
+    locations=None,
 ):
     """Convert the 1d variable data to required format and add it to component_dict.
 
@@ -719,16 +731,35 @@ def add1dVariableToDict(
     :param variable: The variable name
     :type variable: string
 
+    :param locations: locations of the model. Needed for a single-location model whose
+        value has lost its ``space`` coordinate (see below).
+        |br| * the default value is None
+    :type locations: set of strings
+
     :return: component_dict
     """
     if len(comp_var_xr.dims) == 0:
-        # We check for the dimensionality again because single node models will have scalars here.
-        series = pd.Series([comp_var_xr.item()], index=[comp_var_xr.space.item()])
+        # Single-location models store the values as scalars, with the location as a scalar
+        # "space" coordinate. xarray drops that coordinate when the component's dataset holds
+        # a variable with other "space" values (the x/y columns of a part-load curve), so
+        # the value then belongs to the model's only location.
+        if "space" in comp_var_xr.coords:
+            location = comp_var_xr.space.item()
+        elif locations is not None and len(locations) == 1:
+            location = next(iter(locations))
+        else:
+            raise ValueError(
+                f"Cannot tell the location of '{variable}' of '{component}': the value "
+                "has no 'space' coordinate."
+            )
+        series = pd.Series([comp_var_xr.item()], index=[location])
     elif drop_component:
         series = comp_var_xr.drop("component").to_dataframe().unstack(level=0)
         series.index = series.index.droplevel(level=0)
     else:
-        series = comp_var_xr.to_dataframe().unstack(level=0)
+        # Drop scalar coordinates (e.g. "time" in a model with one time step), which
+        # to_dataframe would add as columns.
+        series = comp_var_xr.reset_coords(drop=True).to_dataframe().unstack(level=0)
         series.index = series.index.droplevel(level=0)
 
     class_name = component.split("; ")[0]
