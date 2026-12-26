@@ -1455,6 +1455,11 @@ class StorageModel(ComponentModel):
         )
         constrSet = getattr(pyM, "designDimensionVarSet_" + abbrvName)
 
+        # The limits hold in every period of the year, not only in the typical periods
+        timeSteps = (
+            esM.segmentsPerPeriod if pyM.hasSegmentation else esM.timeStepsPerPeriod
+        )
+
         def SOCMaxPrecise(pyM, loc, compName, ip, pInter, t):
             if compDict[compName].doPreciseTsaModeling:
                 if not pyM.hasSegmentation:
@@ -1468,24 +1473,21 @@ class StorageModel(ComponentModel):
                         <= capVar[loc, compName, ip]
                         * compDict[compName]
                         .processedStateOfChargeMax[ip][loc]
-                        .loc[pInter, t]
+                        .loc[esM.periodsOrder[ip][pInter], t]
                     )
                 return (
                     SOCinter[loc, compName, ip, pInter]
                     * (
                         (1 - compDict[compName].selfDischarge)
-                        ** (
-                            esM.segmentStartTime[ip].to_dict()[
-                                esM.periodsOrder[ip][pInter], t
-                            ]
-                            * esM.hoursPerTimeStep
-                        )
+                        ** esM.segmentStartTime[ip].to_dict()[
+                            esM.periodsOrder[ip][pInter], t
+                        ]
                     )
                     + SOC[loc, compName, ip, esM.periodsOrder[ip][pInter], t]
                     <= capVar[loc, compName, ip]
                     * compDict[compName]
                     .processedStateOfChargeMax[ip][loc]
-                    .loc[pInter, t]
+                    .loc[esM.periodsOrder[ip][pInter], t]
                 )
             return pyomo.Constraint.Skip
 
@@ -1494,7 +1496,8 @@ class StorageModel(ComponentModel):
             "ConstrSOCMaxPrecise_" + abbrvName,
             pyomo.Constraint(
                 constrSet,
-                pyM.intraYearTimeSet,
+                esM.periods,
+                timeSteps,
                 rule=SOCMaxPrecise,
             ),
         )
@@ -1521,6 +1524,11 @@ class StorageModel(ComponentModel):
         )
         preciseSet = getattr(pyM, "varSetPrecise_" + abbrvName)
 
+        # The limits hold in every period of the year, not only in the typical periods
+        timeSteps = (
+            esM.segmentsPerPeriod if pyM.hasSegmentation else esM.timeStepsPerPeriod
+        )
+
         def SOCMinPrecise(pyM, loc, compName, ip, pInter, t):
             if compDict[compName].hasCapacityVariable:
                 if not pyM.hasSegmentation:
@@ -1534,24 +1542,21 @@ class StorageModel(ComponentModel):
                         >= capVar[loc, compName, ip]
                         * compDict[compName]
                         .processedStateOfChargeMin[ip][loc]
-                        .loc[pInter, t]
+                        .loc[esM.periodsOrder[ip][pInter], t]
                     )
                 return (
                     SOCinter[loc, compName, ip, pInter]
                     * (
                         (1 - compDict[compName].selfDischarge)
-                        ** (
-                            esM.segmentStartTime[ip].to_dict()[
-                                esM.periodsOrder[ip][pInter], t
-                            ]
-                            * esM.hoursPerTimeStep
-                        )
+                        ** esM.segmentStartTime[ip].to_dict()[
+                            esM.periodsOrder[ip][pInter], t
+                        ]
                     )
                     + SOC[loc, compName, ip, esM.periodsOrder[ip][pInter], t]
                     >= capVar[loc, compName, ip]
                     * compDict[compName]
                     .processedStateOfChargeMin[ip][loc]
-                    .loc[pInter, t]
+                    .loc[esM.periodsOrder[ip][pInter], t]
                 )
             if not pyM.hasSegmentation:
                 return (
@@ -1563,21 +1568,20 @@ class StorageModel(ComponentModel):
                     + SOC[loc, compName, ip, esM.periodsOrder[ip][pInter], t]
                     >= compDict[compName]
                     .processedStateOfChargeMin[ip][loc]
-                    .loc[pInter, t]
+                    .loc[esM.periodsOrder[ip][pInter], t]
                 )
             return (
                 SOCinter[loc, compName, ip, pInter]
                 * (
                     (1 - compDict[compName].selfDischarge)
-                    ** (
-                        esM.segmentStartTime[ip].to_dict()[
-                            esM.periodsOrder[ip][pInter], t
-                        ]
-                        * esM.hoursPerTimeStep
-                    )
+                    ** esM.segmentStartTime[ip].to_dict()[
+                        esM.periodsOrder[ip][pInter], t
+                    ]
                 )
                 + SOC[loc, compName, ip, esM.periodsOrder[ip][pInter], t]
-                >= compDict[compName].processedStateOfChargeMin[ip][loc].loc[pInter, t]
+                >= compDict[compName]
+                .processedStateOfChargeMin[ip][loc]
+                .loc[esM.periodsOrder[ip][pInter], t]
             )
 
         setattr(
@@ -1586,7 +1590,7 @@ class StorageModel(ComponentModel):
             pyomo.Constraint(
                 preciseSet,
                 esM.periods,
-                esM.timeStepsPerPeriod,
+                timeSteps,
                 rule=SOCMinPrecise,
             ),
         )
