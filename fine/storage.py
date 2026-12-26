@@ -1005,11 +1005,13 @@ class StorageModel(ComponentModel):
 
             def cyclicState(pyM, loc, compName, ip, p):
                 offsetUp_ = (
-                    offsetUp[loc, compName, 0] if (loc, compName, 0) in offsetUp else 0
+                    offsetUp[loc, compName, ip, 0]
+                    if (loc, compName, ip, 0) in offsetUp
+                    else 0
                 )
                 offsetDown_ = (
-                    offsetDown[loc, compName, 0]
-                    if (loc, compName, 0) in offsetDown
+                    offsetDown[loc, compName, ip, 0]
+                    if (loc, compName, ip, 0) in offsetDown
                     else 0
                 )
                 return SOC[loc, compName, ip, 0, 0] == SOC[
@@ -1023,13 +1025,13 @@ class StorageModel(ComponentModel):
             def cyclicState(pyM, loc, compName, ip, p):
                 tLast = esM.numberOfInterPeriodTimeSteps
                 offsetUp_ = (
-                    offsetUp[loc, compName, tLast]
-                    if (loc, compName, tLast) in offsetUp
+                    offsetUp[loc, compName, ip, tLast]
+                    if (loc, compName, ip, tLast) in offsetUp
                     else 0
                 )
                 offsetDown_ = (
-                    offsetDown[loc, compName, tLast]
-                    if (loc, compName, tLast) in offsetDown
+                    offsetDown[loc, compName, ip, tLast]
+                    if (loc, compName, ip, tLast) in offsetDown
                     else 0
                 )
                 return SOCInter[loc, compName, ip, 0] == SOCInter[
@@ -1173,13 +1175,13 @@ class StorageModel(ComponentModel):
 
         def connectInterSOC(pyM, loc, compName, ip, pInter):
             offsetUp_ = (
-                offsetUp[loc, compName, pInter]
-                if (loc, compName, pInter) in offsetUp
+                offsetUp[loc, compName, ip, pInter]
+                if (loc, compName, ip, pInter) in offsetUp
                 else 0
             )
             offsetDown_ = (
-                offsetDown[loc, compName, pInter]
-                if (loc, compName, pInter) in offsetDown
+                offsetDown[loc, compName, ip, pInter]
+                if (loc, compName, ip, pInter) in offsetDown
                 else 0
             )
             if not esM.pyM.hasSegmentation:
