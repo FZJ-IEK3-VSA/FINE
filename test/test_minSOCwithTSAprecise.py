@@ -50,6 +50,7 @@ def test_minSOCwithTSAprecise_at_min_soc_compensates_self_discharge(
     esM.hoursPerTimeStep = hours_per_time_step
     esM.periods = [p_inter]
     esM.timeStepsPerPeriod = [t]
+    esM.segmentsPerPeriod = [t]
     esM.periodsOrder = {
         ip: {
             p_inter: period,
@@ -93,7 +94,7 @@ def test_minSOCwithTSAprecise_at_min_soc_compensates_self_discharge(
     # Reproduce the elapsed time used by minSOCwithTSAprecise() for the
     # self-discharge calculation.
     if has_segmentation:
-        exponent = segment_start_time * hours_per_time_step
+        exponent = segment_start_time
     else:
         exponent = t * hours_per_time_step
 
