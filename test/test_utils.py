@@ -392,6 +392,15 @@ def test_capacityFixWithMissingInvestmentPeriods():
     assert esM.solverSpecs["terminationCondition"] == "optimal"
 
 
+def test_capacityFixWithAllNaNSeries():
+    # An all-NaN series for an investment period is a missing bound (None),
+    # not a fixed capacity, so the model still optimizes.
+    capacityFix = {2023: 1.0, 2028: None, 2033: pd.Series([np.nan], index=["R"])}
+    esM = sourceEsM(capacityFix=capacityFix)
+    esM.optimize(solver="highs", timeSeriesAggregation=False, aggregationModel=None)
+    assert esM.solverSpecs["terminationCondition"] == "optimal"
+
+
 def test_capacityFixDecreasingInStochasticModel():
     # the investment periods of stochastic models are scenarios, so a decreasing
     # capacityFix does not conflict with the technical lifetime

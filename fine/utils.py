@@ -709,6 +709,13 @@ def checkAndSetBounds(esM, name, paramName, MinVal, MaxVal, FixVal):
     processedMaxVal = processBoundParams(esM, MaxVal)
     processedFixVal = processBoundParams(esM, FixVal)
 
+    # A bound that is NaN at every location is no bound at all, so treat it
+    # like a missing (None) bound for that investment period.
+    for processedBound in (processedMinVal, processedMaxVal, processedFixVal):
+        for ip, values in processedBound.items():
+            if values is not None and values.isna().values.all():
+                processedBound[ip] = None
+
     for ip in esM.investmentPeriods:
         if processedMinVal[ip] is not None and (processedMinVal[ip] < 0).any():
             raise ValueError(
