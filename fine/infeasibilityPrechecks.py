@@ -7,8 +7,7 @@ The checks use the full time series and are evaluated separately for each
 investment period; the coupling between investment periods (capacities installed
 over their lifetime, decommissioning of the stock in later investment periods)
 is not considered. A pooled commodity can be moved freely between the locations
-of a pool, like over transmission links with unlimited capacity; outside of its
-pools FINE does not balance it, so it is treated as unlimited there.
+of a pool, like over transmission links with unlimited capacity.
 
 checkCommodityReachability
     Starting from the sources, a commodity becomes available in all locations

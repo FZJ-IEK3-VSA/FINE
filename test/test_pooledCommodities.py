@@ -74,4 +74,70 @@ def test_pooledCommodityBalanceConstraint():
     # purchase at A via the pooled balance
     np.testing.assert_array_almost_equal(
         purchase.loc["A"].values, (demand["B"] + demand["C"]).values
+)
+
+
+def test_pooledCommodityBalancedOutsidePool():
+    """Demand at a location outside a pool must be met at that location.
+
+    Hydrogen is pooled across A and B and can be purchased at A and C.
+    Demand at B is covered via the pool, demand at C (outside the pool)
+    must be covered by the purchase at C itself.
+    """
+    locations = {"A", "B", "C"}
+    numberOfTimeSteps = 4
+
+    esM = fn.EnergySystemModel(
+        locations=locations,
+        commodities={"hydrogen"},
+        numberOfTimeSteps=numberOfTimeSteps,
+        commodityUnitsDict={"hydrogen": "GW"},
+        hoursPerTimeStep=1,
+        costUnit="EUR",
+        lengthUnit="km",
+        pooledCommodities={"hydrogen": {"pool1": ["A", "B"]}},
+    )
+
+    esM.add(
+        fn.Source(
+            esM=esM,
+            name="Purchase",
+            commodity="hydrogen",
+            hasCapacityVariable=False,
+            commodityCost=0.01,
+            locationalEligibility=pd.Series({"A": 1, "B": 0, "C": 1}),
+        )
+    )
+
+    demand = pd.DataFrame(
+        {
+            "A": [0.0] * numberOfTimeSteps,
+            "B": [5.0] * numberOfTimeSteps,
+            "C": [7.0] * numberOfTimeSteps,
+        }
+    )
+    esM.add(
+        fn.Sink(
+            esM=esM,
+            name="Demand",
+            commodity="hydrogen",
+            hasCapacityVariable=False,
+            operationRateFix=demand,
+        )
+    )
+
+    esM.optimize(
+        timeSeriesAggregation=False,
+        solver=ImplementedSolvers.STANDARD_SOLVER.value,
+    )
+
+    sourceSinkModel = esM.componentModelingDict["SourceSinkModel"]
+    purchase = sourceSinkModel.operationVariablesOptimum.xs("Purchase")
+
+    np.testing.assert_array_almost_equal(
+        purchase.loc["A"].values, demand["B"].values
+    )
+    np.testing.assert_array_almost_equal(
+        purchase.loc["C"].values, demand["C"].values
+
     )
