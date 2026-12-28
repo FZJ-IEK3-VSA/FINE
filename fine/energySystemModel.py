@@ -1825,17 +1825,22 @@ class EnergySystemModel:
         """
         utils.output("Declaring commodity balances...", self.verboseLogLevel, 0)
 
-        pooled_commodities = set(self.pooledCommodities.keys())
+        pooled_locations = {
+            commod: {loc for pool in pools for loc in pool}
+            for commod, pools in self.pooledCommodities.items()
+        }
 
         # Declare and initialize a set that states for which location and commodity the commodity balance constraints
         # are non-trivial (i.e. not 0 == 0; trivial constraints raise errors in pyomo).
-        # Pooled commodities are excluded here — they get their own constraint below.
+        # Locations inside a pool are excluded here -- they get their own constraint below.
+        # A pooled commodity still needs a per-location balance at locations
+        # outside all of its pools.
         def initLocationCommoditySet(pyM):
             return (
                 (loc, commod)
                 for loc in self.locations
                 for commod in self.commodities
-                if commod not in pooled_commodities
+                if loc not in pooled_locations.get(commod, set())
                 and any(
                     [
                         mdl.hasOpVariablesForLocationCommodity(self, loc, commod)
