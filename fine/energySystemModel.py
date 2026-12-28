@@ -1826,7 +1826,7 @@ class EnergySystemModel:
         utils.output("Declaring commodity balances...", self.verboseLogLevel, 0)
 
         pooled_locations = {
-            commod: {loc for pool in pools for loc in pool}
+            commod: {loc for pool in pools.values() for loc in pool}
             for commod, pools in self.pooledCommodities.items()
         }
 
